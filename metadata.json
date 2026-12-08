@@ -1,0 +1,6 @@
+{
+  "name": "VoxelScan",
+  "description": "3D spatial scanner, voxel PLY reconstructor, interactive 3D visualizer, and high-thinking AI spatial inspector.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

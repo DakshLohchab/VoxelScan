@@ -1,0 +1,182 @@
+{
+  "entities": {
+    "ScanRecord": {
+      "title": "ScanRecord",
+      "description": "Metadata and spatial bounds for a user's captured 3D room scan.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID of the scan owner."
+        },
+        "title": {
+          "type": "string",
+          "description": "Human-readable room or space title (1-120 chars)."
+        },
+        "pointCount": {
+          "type": "integer",
+          "description": "Number of fused 2cm voxel vertices in the reconstructed PLY."
+        },
+        "triangleCount": {
+          "type": "integer",
+          "description": "Number of neighborhood mesh triangles generated."
+        },
+        "voxelSizeMeters": {
+          "type": "number",
+          "description": "Voxel grid resolution in meters (default 0.02)."
+        },
+        "widthMeters": {
+          "type": "number",
+          "description": "Bounding box width along X axis in meters."
+        },
+        "depthMeters": {
+          "type": "number",
+          "description": "Bounding box depth along Z axis in meters."
+        },
+        "heightMeters": {
+          "type": "number",
+          "description": "Bounding box height along Y axis in meters."
+        },
+        "captureMode": {
+          "type": "string",
+          "enum": ["ARCORE_DEPTH", "SIMULATION_FALLBACK"],
+          "description": "Hardware sensor source used during capture."
+        },
+        "aiSummary": {
+          "type": "string",
+          "description": "Optional latest AI Spatial Inspector analysis summary."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation timestamp written via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last modification timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "title",
+        "pointCount",
+        "triangleCount",
+        "voxelSizeMeters",
+        "widthMeters",
+        "depthMeters",
+        "heightMeters",
+        "captureMode",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ScanMeasurement": {
+      "title": "ScanMeasurement",
+      "description": "A user-placed two-point 3D distance measurement anchored on a scan.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID of the owner."
+        },
+        "scanId": {
+          "type": "string",
+          "description": "Parent scan document ID."
+        },
+        "label": {
+          "type": "string",
+          "description": "Label describing the measured span (e.g. Wall Span 1)."
+        },
+        "startX": { "type": "number" },
+        "startY": { "type": "number" },
+        "startZ": { "type": "number" },
+        "endX": { "type": "number" },
+        "endY": { "type": "number" },
+        "endZ": { "type": "number" },
+        "distanceMeters": {
+          "type": "number",
+          "description": "Euclidean distance in meters between start and end points."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "scanId",
+        "label",
+        "startX",
+        "startY",
+        "startZ",
+        "endX",
+        "endY",
+        "endZ",
+        "distanceMeters",
+        "createdAt"
+      ]
+    },
+    "SemanticObject": {
+      "title": "SemanticObject",
+      "description": "An opt-in detected 3D object (table, desk item, or room exit) anchored to a spatial scan.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "scanId": { "type": "string" },
+        "label": { "type": "string" },
+        "category": {
+          "type": "string",
+          "enum": ["EXIT", "FURNITURE", "DESK_ITEM", "STRUCTURE", "OTHER"]
+        },
+        "confidence": { "type": "number" },
+        "centerX": { "type": "number" },
+        "centerY": { "type": "number" },
+        "centerZ": { "type": "number" },
+        "sizeX": { "type": "number" },
+        "sizeY": { "type": "number" },
+        "sizeZ": { "type": "number" },
+        "source": {
+          "type": "string",
+          "enum": ["ML_KIT", "GEMINI_VISION"]
+        },
+        "exitMarker": { "type": "boolean" },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "scanId",
+        "label",
+        "category",
+        "confidence",
+        "centerX",
+        "centerY",
+        "centerZ",
+        "sizeX",
+        "sizeY",
+        "sizeZ",
+        "source",
+        "exitMarker",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/scans/{scanId}": {
+      "schema": { "$ref": "#/entities/ScanRecord" },
+      "description": "User-owned 3D spatial scan metadata records."
+    },
+    "/users/{userId}/scans/{scanId}/measurements/{measurementId}": {
+      "schema": { "$ref": "#/entities/ScanMeasurement" },
+      "description": "Saved 3D tape measurements belonging to a specific scan."
+    },
+    "/users/{userId}/scans/{scanId}/objects/{objectId}": {
+      "schema": { "$ref": "#/entities/SemanticObject" },
+      "description": "Opt-in detected 3D semantic objects and room exits belonging to a specific scan."
+    }
+  }
+}

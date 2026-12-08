@@ -1,0 +1,233 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidScanRecord(data) {
+      return data.userId is string &&
+             data.userId == request.auth.uid &&
+             data.userId.size() <= 128 &&
+             data.title is string &&
+             data.title.size() >= 1 &&
+             data.title.size() <= 120 &&
+             data.pointCount is int &&
+             data.pointCount >= 0 &&
+             data.pointCount <= 5000000 &&
+             data.triangleCount is int &&
+             data.triangleCount >= 0 &&
+             data.triangleCount <= 5000000 &&
+             data.voxelSizeMeters is number &&
+             data.voxelSizeMeters > 0 &&
+             data.voxelSizeMeters <= 1.0 &&
+             data.widthMeters is number &&
+             data.widthMeters >= 0 &&
+             data.widthMeters <= 500 &&
+             data.depthMeters is number &&
+             data.depthMeters >= 0 &&
+             data.depthMeters <= 500 &&
+             data.heightMeters is number &&
+             data.heightMeters >= 0 &&
+             data.heightMeters <= 500 &&
+             data.captureMode is string &&
+             data.captureMode.size() <= 32 &&
+             data.captureMode in ['ARCORE_DEPTH', 'SIMULATION_FALLBACK'] &&
+             (!('aiSummary' in data) || data.aiSummary == null || (data.aiSummary is string && data.aiSummary.size() <= 4000)) &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time;
+    }
+
+    function isValidMeasurement(data) {
+      return data.userId is string &&
+             data.userId == request.auth.uid &&
+             data.userId.size() <= 128 &&
+             isValidId(data.scanId) &&
+             data.label is string &&
+             data.label.size() >= 1 &&
+             data.label.size() <= 80 &&
+             data.startX is number &&
+             data.startY is number &&
+             data.startZ is number &&
+             data.endX is number &&
+             data.endY is number &&
+             data.endZ is number &&
+             data.distanceMeters is number &&
+             data.distanceMeters >= 0 &&
+             data.distanceMeters <= 1000 &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time;
+    }
+
+    function isValidSemanticObject(data) {
+      return data.userId is string &&
+             data.userId == request.auth.uid &&
+             data.userId.size() <= 128 &&
+             isValidId(data.scanId) &&
+             data.label is string &&
+             data.label.size() >= 1 &&
+             data.label.size() <= 64 &&
+             data.category is string &&
+             data.category in ['EXIT', 'FURNITURE', 'DESK_ITEM', 'STRUCTURE', 'OTHER'] &&
+             data.confidence is number &&
+             data.confidence >= 0 &&
+             data.confidence <= 1.0 &&
+             data.centerX is number &&
+             data.centerY is number &&
+             data.centerZ is number &&
+             data.sizeX is number &&
+             data.sizeX > 0 &&
+             data.sizeX <= 50 &&
+             data.sizeY is number &&
+             data.sizeY > 0 &&
+             data.sizeY <= 50 &&
+             data.sizeZ is number &&
+             data.sizeZ > 0 &&
+             data.sizeZ <= 50 &&
+             data.source is string &&
+             data.source in ['ML_KIT', 'GEMINI_VISION'] &&
+             data.exitMarker is bool &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time;
+    }
+
+    match /users/{userId}/scans/{scanId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(scanId);
+      allow list: if isOwner(userId) && isValidId(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidId(scanId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'title', 'pointCount', 'triangleCount',
+                         'voxelSizeMeters', 'widthMeters', 'depthMeters', 'heightMeters',
+                         'captureMode', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'title', 'pointCount', 'triangleCount',
+                         'voxelSizeMeters', 'widthMeters', 'depthMeters', 'heightMeters',
+                         'captureMode', 'aiSummary', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidScanRecord(incoming());
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidId(scanId) &&
+                       isValidScanRecord(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         // Action: Rename scan
+                         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt']) ||
+                         // Action: Save AI spatial analysis summary
+                         incoming().diff(existing()).affectedKeys().hasOnly(['aiSummary', 'updatedAt']) ||
+                         // Action: Combined title & AI summary update
+                         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'aiSummary', 'updatedAt'])
+                       );
+
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(scanId);
+
+      match /measurements/{measurementId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(scanId) && isValidId(measurementId);
+        allow list: if isOwner(userId) && isValidId(userId) && isValidId(scanId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(scanId) &&
+                         isValidId(measurementId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'scanId', 'label',
+                           'startX', 'startY', 'startZ',
+                           'endX', 'endY', 'endZ',
+                           'distanceMeters', 'createdAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'scanId', 'label',
+                           'startX', 'startY', 'startZ',
+                           'endX', 'endY', 'endZ',
+                           'distanceMeters', 'createdAt'
+                         ]) &&
+                         incoming().scanId == scanId &&
+                         isValidMeasurement(incoming()) &&
+                         exists(/databases/$(database)/documents/users/$(userId)/scans/$(scanId));
+
+        allow update: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(scanId) &&
+                         isValidId(measurementId) &&
+                         isValidMeasurement(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().scanId == existing().scanId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['label']);
+
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(scanId) && isValidId(measurementId);
+      }
+
+      match /objects/{objectId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(scanId) && isValidId(objectId);
+        allow list: if isOwner(userId) && isValidId(userId) && isValidId(scanId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(scanId) &&
+                         isValidId(objectId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'scanId', 'label', 'category', 'confidence',
+                           'centerX', 'centerY', 'centerZ',
+                           'sizeX', 'sizeY', 'sizeZ',
+                           'source', 'exitMarker', 'createdAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'scanId', 'label', 'category', 'confidence',
+                           'centerX', 'centerY', 'centerZ',
+                           'sizeX', 'sizeY', 'sizeZ',
+                           'source', 'exitMarker', 'createdAt'
+                         ]) &&
+                         incoming().scanId == scanId &&
+                         isValidSemanticObject(incoming()) &&
+                         exists(/databases/$(database)/documents/users/$(userId)/scans/$(scanId));
+
+        allow update: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(scanId) &&
+                         isValidId(objectId) &&
+                         isValidSemanticObject(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().scanId == existing().scanId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'label', 'category', 'confidence',
+                           'centerX', 'centerY', 'centerZ',
+                           'sizeX', 'sizeY', 'sizeZ',
+                           'source', 'exitMarker'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(scanId) && isValidId(objectId);
+      }
+    }
+  }
+}
