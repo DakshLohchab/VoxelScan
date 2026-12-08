@@ -55,7 +55,9 @@ data class ArViewerUiState(
     val cameraRight: Vec3 = Vec3(1f, 0f, 0f),
     val cameraUp: Vec3 = Vec3(0f, 1f, 0f),
     val statusMessage: String? = null,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val arSessionError: String? = null,
+    val arRetryCounter: Int = 0
 )
 
 class ArViewerViewModel(
@@ -71,7 +73,10 @@ class ArViewerViewModel(
     private val _uiState = MutableStateFlow(
         ArViewerUiState(
             captureMode = if (arCoreSupported) CaptureMode.ARCORE_DEPTH else CaptureMode.SIMULATION_FALLBACK,
-            trackingHealth = if (arCoreSupported) TrackingHealth.INITIALIZING else TrackingHealth.SIMULATION_FALLBACK
+            trackingHealth = if (arCoreSupported) TrackingHealth.INITIALIZING else TrackingHealth.SIMULATION_FALLBACK,
+            arSessionError = if (!arCoreSupported) {
+                "ARCore is not supported on this device."
+            } else null
         )
     )
     val uiState: StateFlow<ArViewerUiState> = _uiState.asStateFlow()
@@ -126,11 +131,35 @@ class ArViewerViewModel(
         }
     }
 
+    fun onArSessionFailed(reason: String) {
+        Log.w(AR_TAG, "ARSceneView session failed: $reason")
+        _uiState.update {
+            it.copy(
+                arSessionError = reason,
+                trackingHealth = TrackingHealth.INITIALIZING
+            )
+        }
+    }
+
+    fun retryArSession() {
+        _uiState.update {
+            it.copy(
+                captureMode = CaptureMode.ARCORE_DEPTH,
+                trackingHealth = TrackingHealth.INITIALIZING,
+                arSessionError = null,
+                errorMessage = null,
+                arRetryCounter = it.arRetryCounter + 1,
+                statusMessage = "Retrying ARCore camera session…"
+            )
+        }
+    }
+
     fun switchToSimulationFallback() {
         _uiState.update {
             it.copy(
                 captureMode = CaptureMode.SIMULATION_FALLBACK,
-                trackingHealth = TrackingHealth.SIMULATION_FALLBACK
+                trackingHealth = TrackingHealth.SIMULATION_FALLBACK,
+                arSessionError = null
             )
         }
     }

@@ -11,7 +11,45 @@ import kotlin.math.acos
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.sqrt
+
+/**
+ * Pure-JVM, thread-safe snapshot copied synchronously on the ARCore frame callback before
+ * closing ARCore's native [Image] and advancing the [com.google.ar.core.Frame].
+ *
+ * Prevents native `Image` / `CameraIntrinsics` invalidation exceptions when processing on
+ * background threads!
+ */
+class CapturedArFramePacket(
+    val timestampNs: Long,
+    val camToWorld: FloatArray,
+    val worldToCam: FloatArray,
+    val tx: Float,
+    val ty: Float,
+    val tz: Float,
+    val qx: Float,
+    val qy: Float,
+    val qz: Float,
+    val qw: Float,
+    // Plain value copies of ARCore CPU camera intrinsics
+    val imgWidth: Int,
+    val imgHeight: Int,
+    val fx: Float,
+    val fy: Float,
+    val cx: Float,
+    val cy: Float,
+    // Downscaled depth map (optional — null if device lacks ARCore Depth or depth not yet ready)
+    val depthWidth: Int,
+    val depthHeight: Int,
+    val depthMeters: FloatArray?,
+    val depthConfidence: FloatArray?,
+    val validDepthPixels: Int,
+    // Downscaled RGB + Luma aligned to depth (or MVS 128x96 resolution)
+    val colorWidth: Int,
+    val colorHeight: Int,
+    val rgbPacked: IntArray?,
+    val luma: ByteArray?,
+    val meanLuma: Float
+)
 
 /**
  * Calibrated metric depth frame paired with RGB colors and 4x4 camera pose matrices.
@@ -35,20 +73,20 @@ data class RefinedDepthFrame(
 
 /**
  * Implements Mobile3DRecon Section 4 (Yang et al., IEEE TVCG 2020):
- * 1. Keyframe pool & Top-2 Reference Selection (Eqs. 1–4): baseline ~0.6m + view-angle overlap.
- * 2. Multi-View Semi-Global Matching (Eqs. 5–11): inverse-depth plane sweep with direct 3D
- *    reprojection, 3x3 Census Transform Hamming distance, 8-path SGM with gradient-adaptive P2,
- *    and sub-level parabola fitting (used whenever ARCore Depth is unavailable or sparse).
- * 3. Drory + 5x5 Neighborhood Confidence Filtering (Eqs. 12–14): discards pixels with M(x) < 0.15.
- * 4. RGB Edge-Guided Joint Bilateral Depth Refinement (Eq. 17 edge weight e^(-alpha*|grad I|)):
- *    denoises planar surfaces while preserving crisp edges around desks, monitors, and small items.
+ * 1. Synchronous zero-leak packet extraction from ARCore Depth16 + Camera YUV + Intrinsics
+ *    so background processing NEVER touches closed/expired ARCore native handles.
+ * 2. Full 16-bit ARCore Depth (`acquireDepthImage16Bits` & `acquireRawDepthImage16Bits`)
+ *    supporting both full unsigned mm AND 13-bit+3-bit Android DEPTH16 layouts.
+ * 3. Keyframe pool & Top-2 Reference Selection (Eqs. 1–4) + Multi-View Semi-Global Matching
+ *    (Census + 8-path SGM + Drory confidence filtering) for phones without ARCore Depth API.
+ * 4. RGB Edge-Guided Joint Bilateral Depth Refinement (Eq. 17).
  */
 class MonocularMvsDepthEstimator(
     private val mvsWidth: Int = 128,
     private val mvsHeight: Int = 96,
     private val depthLevels: Int = 24,
-    private val minDepthMeters: Float = 0.35f,
-    private val maxDepthMeters: Float = 4.80f
+    private val minDepthMeters: Float = 0.25f,
+    private val maxDepthMeters: Float = 5.20f
 ) {
     private data class Keyframe(
         val width: Int,
@@ -75,149 +113,341 @@ class MonocularMvsDepthEstimator(
 
     fun keyframeCount(): Int = keyframes.size
 
-    /**
-     * Converts an ARCore 16-bit depth image + optional YUV camera frame into a clean,
-     * edge-refined metric [RefinedDepthFrame], and also records a keyframe into the MVS pool.
-     */
-    fun processArCoreDepthFrame(
-        depthImage: Image,
-        cameraImage: Image?,
-        cameraPose: Pose,
-        intrinsics: CameraIntrinsics,
-        targetMaxWidth: Int = 160
-    ): RefinedDepthFrame? {
-        val srcW = depthImage.width
-        val srcH = depthImage.height
-        val depthPlane = depthImage.planes.firstOrNull() ?: return null
-        val depthBuf = depthPlane.buffer.order(ByteOrder.LITTLE_ENDIAN)
-        val depthRowStride = depthPlane.rowStride
-        val depthPixelStride = depthPlane.pixelStride
+    companion object {
+        /**
+         * Copies ARCore depth + camera YUV + pose + intrinsics into a pure-JVM [CapturedArFramePacket]
+         * synchronously on the ARCore callback thread (~1–2 ms). Callers MUST close [depthImage]
+         * and [cameraImage] immediately after this returns!
+         */
+        fun capturePacketOnArThread(
+            depthImage: Image?,
+            cameraImage: Image?,
+            cameraPose: Pose,
+            intrinsics: CameraIntrinsics,
+            timestampNs: Long,
+            targetDepthMaxWidth: Int = 144,
+            mvsColorWidth: Int = 128,
+            mvsColorHeight: Int = 96
+        ): CapturedArFramePacket? {
+            if (depthImage == null && cameraImage == null) return null
 
-        val step = max(1, (srcW + targetMaxWidth - 1) / targetMaxWidth)
-        val w = (srcW + step - 1) / step
-        val h = (srcH + step - 1) / step
-        if (w < 8 || h < 8) return null
+            val imageDims = intrinsics.imageDimensions
+            val imgW = imageDims[0].coerceAtLeast(1)
+            val imgH = imageDims[1].coerceAtLeast(1)
+            val focal = intrinsics.focalLength
+            val pp = intrinsics.principalPoint
 
-        val imageDims = intrinsics.imageDimensions
-        val scaleX = w.toFloat() / imageDims[0].coerceAtLeast(1).toFloat()
-        val scaleY = h.toFloat() / imageDims[1].coerceAtLeast(1).toFloat()
-        val fx = intrinsics.focalLength[0] * scaleX
-        val fy = intrinsics.focalLength[1] * scaleY
-        val cx = intrinsics.principalPoint[0] * scaleX
-        val cy = intrinsics.principalPoint[1] * scaleY
+            val camToWorld = FloatArray(16)
+            cameraPose.toMatrix(camToWorld, 0)
+            val worldToCam = FloatArray(16)
+            Matrix.invertM(worldToCam, 0, camToWorld, 0)
 
-        val rawDepth = FloatArray(w * h)
-        val conf = FloatArray(w * h)
-        val rgb = IntArray(w * h)
-        val luma = ByteArray(w * h)
+            var depthW = 0
+            var depthH = 0
+            var depthArr: FloatArray? = null
+            var confArr: FloatArray? = null
+            var validDepthPixels = 0
 
-        val camW = cameraImage?.width ?: 0
-        val camH = cameraImage?.height ?: 0
-        val yPlane = cameraImage?.planes?.getOrNull(0)
-        val uPlane = cameraImage?.planes?.getOrNull(1)
-        val vPlane = cameraImage?.planes?.getOrNull(2)
+            if (depthImage != null) {
+                val srcW = depthImage.width
+                val srcH = depthImage.height
+                val depthPlane = depthImage.planes.firstOrNull()
+                if (depthPlane != null && srcW >= 8 && srcH >= 8) {
+                    val depthBuf = depthPlane.buffer.order(ByteOrder.LITTLE_ENDIAN)
+                    val rowStride = depthPlane.rowStride
+                    val pixStride = depthPlane.pixelStride
+                    val step = max(1, (srcW + targetDepthMaxWidth - 1) / targetDepthMaxWidth)
+                    val w = (srcW + step - 1) / step
+                    val h = (srcH + step - 1) / step
+                    val rawDepth = FloatArray(w * h)
+                    val conf = FloatArray(w * h)
 
-        var lumaSum = 0L
-        var lumaCount = 0
-        var validPixels = 0
+                    for (y in 0 until h) {
+                        val sv = (y * step).coerceAtMost(srcH - 1)
+                        val rowOff = sv * rowStride
+                        for (x in 0 until w) {
+                            val su = (x * step).coerceAtMost(srcW - 1)
+                            val byteIdx = rowOff + su * pixStride
+                            if (byteIdx + 1 < depthBuf.limit()) {
+                                val raw = depthBuf.getShort(byteIdx).toInt() and 0xFFFF
+                                if (raw != 0) {
+                                    // ARCore acquireDepthImage16Bits stores full 16-bit unsigned mm;
+                                    // Android DEPTH16 stores 13-bit mm + 3-bit confidence.
+                                    // Support BOTH cleanly!
+                                    val depthMm: Int
+                                    val cVal: Float
+                                    if (raw in 180..6500) {
+                                        depthMm = raw
+                                        cVal = 0.88f
+                                    } else {
+                                        val masked = raw and 0x1FFF
+                                        val rawConf = (raw ushr 13) and 0x07
+                                        if (masked in 180..6500 && rawConf != 1) {
+                                            depthMm = masked
+                                            cVal = if (rawConf == 0) 0.90f else (rawConf / 7f).coerceIn(0.45f, 1.0f)
+                                        } else {
+                                            depthMm = 0
+                                            cVal = 0f
+                                        }
+                                    }
+                                    if (depthMm > 0) {
+                                        val idx = y * w + x
+                                        rawDepth[idx] = depthMm * 0.001f
+                                        conf[idx] = cVal
+                                        validDepthPixels++
+                                    }
+                                }
+                            }
+                        }
+                    }
 
-        for (y in 0 until h) {
-            val sv = (y * step).coerceAtMost(srcH - 1)
-            val rowOff = sv * depthRowStride
-            for (x in 0 until w) {
-                val su = (x * step).coerceAtMost(srcW - 1)
-                val idx = y * w + x
-                val byteIdx = rowOff + su * depthPixelStride
-                if (byteIdx + 1 < depthBuf.limit()) {
-                    val raw = depthBuf.getShort(byteIdx).toInt() and 0xFFFF
-                    val depthMm = raw and 0x1FFF
-                    val rawConf = (raw ushr 13) and 0x07
-                    if (depthMm in 220..5200 && (rawConf == 0 || rawConf >= 3)) {
-                        rawDepth[idx] = depthMm * 0.001f
-                        conf[idx] = if (rawConf == 0) 0.85f else (rawConf / 7f).coerceIn(0.4f, 1.0f)
-                        validPixels++
+                    if (validDepthPixels >= 32) {
+                        depthW = w
+                        depthH = h
+                        depthArr = rawDepth
+                        confArr = conf
                     }
                 }
-
-                var r = 132
-                var g = 148
-                var b = 166
-                var lumaByte = 140
-                if (cameraImage != null && yPlane != null && uPlane != null && vPlane != null && camW > 0 && camH > 0) {
-                    val cu = ((su.toFloat() / srcW) * (camW - 1)).toInt().coerceIn(0, camW - 1)
-                    val cv = ((sv.toFloat() / srcH) * (camH - 1)).toInt().coerceIn(0, camH - 1)
-                    val yIdx = cv * yPlane.rowStride + cu * yPlane.pixelStride
-                    val uvRow = cv / 2
-                    val uvCol = cu / 2
-                    val uIdx = uvRow * uPlane.rowStride + uvCol * uPlane.pixelStride
-                    val vIdx = uvRow * vPlane.rowStride + uvCol * vPlane.pixelStride
-                    if (yIdx < yPlane.buffer.limit() && uIdx < uPlane.buffer.limit() && vIdx < vPlane.buffer.limit()) {
-                        val yv = yPlane.buffer.get(yIdx).toInt() and 0xFF
-                        val uv = (uPlane.buffer.get(uIdx).toInt() and 0xFF) - 128
-                        val vv = (vPlane.buffer.get(vIdx).toInt() and 0xFF) - 128
-                        lumaByte = yv
-                        lumaSum += yv
-                        lumaCount++
-                        r = (yv + 1.402f * vv).toInt().coerceIn(0, 255)
-                        g = (yv - 0.344136f * uv - 0.714136f * vv).toInt().coerceIn(0, 255)
-                        b = (yv + 1.772f * uv).toInt().coerceIn(0, 255)
-                    }
-                }
-                rgb[idx] = (r shl 16) or (g shl 8) or b
-                luma[idx] = lumaByte.toByte()
             }
+
+            // Copy downscaled color + luma from cameraImage (aligned to depth size if present, else MVS size)
+            val colorW = if (depthW > 0) depthW else mvsColorWidth
+            val colorH = if (depthH > 0) depthH else mvsColorHeight
+            var rgbArr: IntArray? = null
+            var lumaArr: ByteArray? = null
+            var meanLuma = 128f
+
+            if (cameraImage != null && cameraImage.width >= 16 && cameraImage.height >= 16) {
+                val srcW = cameraImage.width
+                val srcH = cameraImage.height
+                val yPlane = cameraImage.planes.getOrNull(0)
+                val uPlane = cameraImage.planes.getOrNull(1)
+                val vPlane = cameraImage.planes.getOrNull(2)
+                if (yPlane != null) {
+                    val rgb = IntArray(colorW * colorH)
+                    val luma = ByteArray(colorW * colorH)
+                    val yBuf = yPlane.buffer
+                    val yRowStride = yPlane.rowStride
+                    val yPixStride = yPlane.pixelStride
+                    val uBuf = uPlane?.buffer
+                    val uRowStride = uPlane?.rowStride ?: 0
+                    val uPixStride = uPlane?.pixelStride ?: 0
+                    val vBuf = vPlane?.buffer
+                    val vRowStride = vPlane?.rowStride ?: 0
+                    val vPixStride = vPlane?.pixelStride ?: 0
+
+                    var lumaSum = 0L
+                    for (y in 0 until colorH) {
+                        val sv = ((y.toFloat() / colorH) * (srcH - 1)).toInt().coerceIn(0, srcH - 1)
+                        val yRow = sv * yRowStride
+                        val uvRow = sv / 2
+                        for (x in 0 until colorW) {
+                            val su = ((x.toFloat() / colorW) * (srcW - 1)).toInt().coerceIn(0, srcW - 1)
+                            val yIdx = yRow + su * yPixStride
+                            val yv = if (yIdx < yBuf.limit()) yBuf.get(yIdx).toInt() and 0xFF else 128
+                            val idx = y * colorW + x
+                            luma[idx] = yv.toByte()
+                            lumaSum += yv
+
+                            var r = yv
+                            var g = yv
+                            var b = yv
+                            if (uBuf != null && vBuf != null) {
+                                val uvCol = su / 2
+                                val uIdx = uvRow * uRowStride + uvCol * uPixStride
+                                val vIdx = uvRow * vRowStride + uvCol * vPixStride
+                                if (uIdx < uBuf.limit() && vIdx < vBuf.limit()) {
+                                    val uv = (uBuf.get(uIdx).toInt() and 0xFF) - 128
+                                    val vv = (vBuf.get(vIdx).toInt() and 0xFF) - 128
+                                    r = (yv + 1.402f * vv).toInt().coerceIn(0, 255)
+                                    g = (yv - 0.344136f * uv - 0.714136f * vv).toInt().coerceIn(0, 255)
+                                    b = (yv + 1.772f * uv).toInt().coerceIn(0, 255)
+                                }
+                            }
+                            rgb[idx] = (r shl 16) or (g shl 8) or b
+                        }
+                    }
+                    rgbArr = rgb
+                    lumaArr = luma
+                    meanLuma = lumaSum.toFloat() / (colorW * colorH).coerceAtLeast(1)
+                }
+            }
+
+            if (depthArr == null && lumaArr == null) return null
+
+            return CapturedArFramePacket(
+                timestampNs = timestampNs,
+                camToWorld = camToWorld,
+                worldToCam = worldToCam,
+                tx = cameraPose.tx(),
+                ty = cameraPose.ty(),
+                tz = cameraPose.tz(),
+                qx = cameraPose.qx(),
+                qy = cameraPose.qy(),
+                qz = cameraPose.qz(),
+                qw = cameraPose.qw(),
+                imgWidth = imgW,
+                imgHeight = imgH,
+                fx = focal[0],
+                fy = focal[1],
+                cx = pp[0],
+                cy = pp[1],
+                depthWidth = depthW,
+                depthHeight = depthH,
+                depthMeters = depthArr,
+                depthConfidence = confArr,
+                validDepthPixels = validDepthPixels,
+                colorWidth = colorW,
+                colorHeight = colorH,
+                rgbPacked = rgbArr,
+                luma = lumaArr,
+                meanLuma = meanLuma
+            )
         }
-
-        val camToWorld = FloatArray(16)
-        cameraPose.toMatrix(camToWorld, 0)
-        val worldToCam = FloatArray(16)
-        Matrix.invertM(worldToCam, 0, camToWorld, 0)
-
-        // Also seed the MVS keyframe ring buffer so monocular fallback is always warm
-        if (cameraImage != null) {
-            recordKeyframeFromCameraImage(cameraImage, cameraPose, intrinsics)
-        }
-
-        if (validPixels < (w * h) / 14) {
-            return null
-        }
-
-        val refined = applyEdgeGuidedBilateralRefinement(
-            rawDepth = rawDepth,
-            confidence = conf,
-            luma = luma,
-            width = w,
-            height = h
-        )
-
-        return RefinedDepthFrame(
-            width = w,
-            height = h,
-            depthMeters = refined,
-            confidence = conf,
-            rgbPacked = rgb,
-            camToWorld = camToWorld,
-            worldToCam = worldToCam,
-            fx = fx,
-            fy = fy,
-            cx = cx,
-            cy = cy,
-            source = DepthSourceMode.ARCORE_DEPTH,
-            meanLuma = if (lumaCount > 0) lumaSum.toFloat() / lumaCount else 128f
-        )
     }
 
     /**
-     * Mobile3DRecon Monocular Multi-View SGM Fallback (Sec. 4.1–4.3):
-     * Estimates a dense, edge-refined metric depth map purely from tracked monocular RGB keyframes
-     * when ARCore 16-bit depth is unavailable or warming up.
+     * Thread-safe background processor for a [CapturedArFramePacket].
+     * Uses ARCore 16-bit depth + edge-guided refinement when available, or seamlessly runs
+     * Mobile3DRecon Multi-View SGM monocular depth estimation on non-Depth devices!
      */
-    fun estimateMonocularMvsDepth(
-        cameraImage: Image,
-        cameraPose: Pose,
-        intrinsics: CameraIntrinsics
-    ): RefinedDepthFrame? {
-        val current = extractDownscaledKeyframe(cameraImage, cameraPose, intrinsics) ?: return null
+    fun processCapturedPacket(packet: CapturedArFramePacket): RefinedDepthFrame? {
+        // 1. Primary path: ARCore 16-bit depth map (smooth or raw)
+        if (packet.depthMeters != null && packet.depthConfidence != null &&
+            packet.depthWidth >= 8 && packet.depthHeight >= 8 && packet.validDepthPixels >= 32
+        ) {
+            val w = packet.depthWidth
+            val h = packet.depthHeight
+            val scaleX = w.toFloat() / packet.imgWidth.coerceAtLeast(1).toFloat()
+            val scaleY = h.toFloat() / packet.imgHeight.coerceAtLeast(1).toFloat()
+            val fx = packet.fx * scaleX
+            val fy = packet.fy * scaleY
+            val cx = packet.cx * scaleX
+            val cy = packet.cy * scaleY
+
+            val rgb = packet.rgbPacked?.takeIf { it.size == w * h } ?: IntArray(w * h) {
+                (142 shl 16) or (156 shl 8) or 172
+            }
+            val luma = packet.luma?.takeIf { it.size == w * h } ?: ByteArray(w * h) { 140.toByte() }
+
+            // Also keep the MVS keyframe pool warm
+            if (packet.rgbPacked != null && packet.luma != null) {
+                maybeAddKeyframe(buildKeyframeFromPacket(packet))
+            }
+
+            // For dense depth maps run edge-guided bilateral refinement; for sparse raw depth keep crisp pixels
+            val refinedDepth = if (packet.validDepthPixels >= (w * h) / 6) {
+                applyEdgeGuidedBilateralRefinement(
+                    rawDepth = packet.depthMeters,
+                    confidence = packet.depthConfidence,
+                    luma = luma,
+                    width = w,
+                    height = h
+                )
+            } else {
+                packet.depthMeters
+            }
+
+            return RefinedDepthFrame(
+                width = w,
+                height = h,
+                depthMeters = refinedDepth,
+                confidence = packet.depthConfidence,
+                rgbPacked = rgb,
+                camToWorld = packet.camToWorld,
+                worldToCam = packet.worldToCam,
+                fx = fx,
+                fy = fy,
+                cx = cx,
+                cy = cy,
+                source = DepthSourceMode.ARCORE_DEPTH,
+                meanLuma = packet.meanLuma
+            )
+        }
+
+        // 2. Fallback path: Mobile3DRecon Monocular Multi-View SGM from tracked RGB keyframes
+        if (packet.luma != null && packet.rgbPacked != null) {
+            return estimateMonocularMvsFromPacket(packet)
+        }
+
+        return null
+    }
+
+    private fun buildKeyframeFromPacket(packet: CapturedArFramePacket): Keyframe {
+        val srcW = packet.colorWidth
+        val srcH = packet.colorHeight
+        val srcLuma = packet.luma!!
+        val srcRgb = packet.rgbPacked!!
+
+        val w = mvsWidth
+        val h = mvsHeight
+        val luma: ByteArray
+        val rgb: IntArray
+
+        if (srcW == w && srcH == h) {
+            luma = srcLuma
+            rgb = srcRgb
+        } else {
+            luma = ByteArray(w * h)
+            rgb = IntArray(w * h)
+            for (y in 0 until h) {
+                val sv = ((y.toFloat() / h) * (srcH - 1)).toInt().coerceIn(0, srcH - 1)
+                val rowOff = sv * srcW
+                for (x in 0 until w) {
+                    val su = ((x.toFloat() / w) * (srcW - 1)).toInt().coerceIn(0, srcW - 1)
+                    val sIdx = rowOff + su
+                    val dIdx = y * w + x
+                    luma[dIdx] = srcLuma[sIdx]
+                    rgb[dIdx] = srcRgb[sIdx]
+                }
+            }
+        }
+
+        val census = ByteArray(w * h)
+        for (y in 1 until h - 1) {
+            val row = y * w
+            for (x in 1 until w - 1) {
+                val center = luma[row + x].toInt() and 0xFF
+                var bits = 0
+                var bit = 0
+                for (dy in -1..1) {
+                    val nRow = (y + dy) * w
+                    for (dx in -1..1) {
+                        if (dx == 0 && dy == 0) continue
+                        val neighbor = luma[nRow + x + dx].toInt() and 0xFF
+                        if (neighbor > center) bits = bits or (1 shl bit)
+                        bit++
+                    }
+                }
+                census[row + x] = bits.toByte()
+            }
+        }
+
+        val sx = w.toFloat() / packet.imgWidth.coerceAtLeast(1).toFloat()
+        val sy = h.toFloat() / packet.imgHeight.coerceAtLeast(1).toFloat()
+        val c2w = packet.camToWorld
+        // OpenGL camera looks down -Z column of camToWorld (columns 8, 9, 10)
+        val viewDir = Vec3(-c2w[8], -c2w[9], -c2w[10]).normalized()
+
+        return Keyframe(
+            width = w,
+            height = h,
+            luma = luma,
+            census = census,
+            rgbPacked = rgb,
+            camToWorld = c2w,
+            worldToCam = packet.worldToCam,
+            camCenter = Vec3(packet.tx, packet.ty, packet.tz),
+            viewDir = viewDir,
+            fx = packet.fx * sx,
+            fy = packet.fy * sy,
+            cx = packet.cx * sx,
+            cy = packet.cy * sy
+        )
+    }
+
+    private fun estimateMonocularMvsFromPacket(packet: CapturedArFramePacket): RefinedDepthFrame? {
+        val current = buildKeyframeFromPacket(packet)
         val refs = selectTopTwoReferenceKeyframes(current)
         maybeAddKeyframe(current)
 
@@ -238,7 +468,6 @@ class MonocularMvsDepthEstimator(
         val scoreSum = refs.sumOf { it.second.toDouble() }.toFloat().coerceAtLeast(1e-4f)
         val refWeights = FloatArray(refs.size) { refs[it].second / scoreSum }
 
-        // Step 1: Multi-View Plane-Sweep Cost Volume C(x, d) using Census Hamming distance (Eqs. 5–7)
         val costVol = FloatArray(w * h * L)
         val maxSingleCost = 10f
 
@@ -291,11 +520,8 @@ class MonocularMvsDepthEstimator(
             }
         }
 
-        // Step 2: 8-Direction Semi-Global Matching with gradient-adaptive P2 (Eqs. 8–10)
+        // 8-Direction Semi-Global Matching with gradient-adaptive P2
         val aggCost = FloatArray(w * h * L)
-        val pathMinCost = FloatArray(w * h)
-        val pathBestAtWinner = FloatArray(w * h)
-
         val dirs = arrayOf(
             intArrayOf(1, 0), intArrayOf(-1, 0),
             intArrayOf(0, 1), intArrayOf(0, -1),
@@ -306,10 +532,8 @@ class MonocularMvsDepthEstimator(
         val p2Base = 9.5f
         val p2Slope = 0.08f
         val prevL = FloatArray(L)
-        val curL = FloatArray(L)
-
-        // First run 4 cardinal + 4 diagonal SGM passes and accumulate into aggCost
         val pathBuffer = FloatArray(w * h * L)
+
         for (dir in dirs) {
             val dx = dir[0]
             val dy = dir[1]
@@ -352,7 +576,6 @@ class MonocularMvsDepthEstimator(
                         if (d + 1 < L) best = min(best, prevL[d + 1] + p1)
                         best = min(best, minPrev + p2)
                         val v = costVol[base + d] + best - minPrev
-                        curL[d] = v
                         pathBuffer[base + d] = v
                         aggCost[base + d] += v
                     }
@@ -360,10 +583,8 @@ class MonocularMvsDepthEstimator(
             }
         }
 
-        // Step 3: Winner-takes-all + sub-level parabola refinement (Eq. 11) + Drory uncertainty (Eq. 12–14)
         val rawDepth = FloatArray(w * h)
         val uncertainty = FloatArray(w * h)
-        val winnerIdxArr = IntArray(w * h) { -1 }
 
         for (y in 2 until h - 2) {
             for (x in 2 until w - 2) {
@@ -383,7 +604,6 @@ class MonocularMvsDepthEstimator(
                     }
                 }
 
-                // Sub-level quadratic parabola interpolation (Eq. 11)
                 var refinedD = bestD.toFloat()
                 if (bestD in 1 until L - 1) {
                     val cMinus = aggCost[base + bestD - 1]
@@ -397,15 +617,12 @@ class MonocularMvsDepthEstimator(
 
                 val invD = invDMin + refinedD * invDStep
                 rawDepth[pIdx] = (1f / invD).coerceIn(minDepthMeters, maxDepthMeters)
-                winnerIdxArr[pIdx] = bestD
 
-                // Uncertainty proxy from SGM peak sharpness & aggregate minimum (Drory-inspired)
                 val margin = (secondBestC - bestC).coerceAtLeast(0f)
                 uncertainty[pIdx] = (bestC / (margin + 1.5f)).coerceAtLeast(0f)
             }
         }
 
-        // Step 4: Neighborhood discontinuity weighting omega(x) and confidence filter M(x) >= 0.15 (Eqs. 13–14)
         val confidence = FloatArray(w * h)
         var maxWeightedU = 1e-4f
         val weightedU = FloatArray(w * h)
@@ -438,7 +655,7 @@ class MonocularMvsDepthEstimator(
         for (i in 0 until w * h) {
             if (rawDepth[i] <= 0f) continue
             val m = (1f - (weightedU[i] / maxWeightedU)).coerceIn(0f, 1f)
-            if (m < 0.15f) {
+            if (m < 0.14f) {
                 rawDepth[i] = 0f
                 confidence[i] = 0f
             } else {
@@ -447,7 +664,7 @@ class MonocularMvsDepthEstimator(
             }
         }
 
-        if (validCount < (w * h) / 20) return null
+        if (validCount < 64) return null
 
         val refined = applyEdgeGuidedBilateralRefinement(
             rawDepth = rawDepth,
@@ -456,10 +673,6 @@ class MonocularMvsDepthEstimator(
             width = w,
             height = h
         )
-
-        var lumaSum = 0L
-        for (b in current.luma) lumaSum += (b.toInt() and 0xFF)
-        val meanLuma = lumaSum.toFloat() / current.luma.size.coerceAtLeast(1)
 
         return RefinedDepthFrame(
             width = w,
@@ -474,14 +687,12 @@ class MonocularMvsDepthEstimator(
             cx = current.cx,
             cy = current.cy,
             source = DepthSourceMode.MONOCULAR_SGM,
-            meanLuma = meanLuma
+            meanLuma = packet.meanLuma
         )
     }
 
     /**
-     * RGB Edge-Guided Joint Bilateral Filter inspired by Mobile3DRecon Eq. 17:
-     * preserves sharp depth boundaries where image intensity gradient |∇I| is large,
-     * while smoothing noisy depth over flat desks, walls, and floors.
+     * RGB Edge-Guided Joint Bilateral Filter (Mobile3DRecon Eq. 17).
      */
     fun applyEdgeGuidedBilateralRefinement(
         rawDepth: FloatArray,
@@ -493,7 +704,7 @@ class MonocularMvsDepthEstimator(
         val out = FloatArray(width * height)
         val sigmaSpatial = 1.6f
         val invTwoSigmaS2 = 1f / (2f * sigmaSpatial * sigmaSpatial)
-        val alphaEdge = 0.045f // Eq. 17 edge sensitivity parameter
+        val alphaEdge = 0.045f
         val sigmaDepth = 0.10f
         val invTwoSigmaD2 = 1f / (2f * sigmaDepth * sigmaDepth)
 
@@ -520,7 +731,7 @@ class MonocularMvsDepthEstimator(
                         val dn = rawDepth[nIdx]
                         if (dn <= 0f) continue
                         val dd = abs(dn - dCenter)
-                        if (dd > 0.18f) continue // Hard depth jump guard prevents flying bridge artifacts
+                        if (dd > 0.18f) continue
                         val dx = nx - x
                         val spatial = (dx * dx + dy * dy) * invTwoSigmaS2
                         val gradI = abs((luma[nIdx].toInt() and 0xFF) - lCenter)
@@ -536,22 +747,13 @@ class MonocularMvsDepthEstimator(
         return out
     }
 
-    private fun recordKeyframeFromCameraImage(
-        cameraImage: Image,
-        cameraPose: Pose,
-        intrinsics: CameraIntrinsics
-    ) {
-        val kf = extractDownscaledKeyframe(cameraImage, cameraPose, intrinsics) ?: return
-        maybeAddKeyframe(kf)
-    }
-
     private fun maybeAddKeyframe(candidate: Keyframe) {
         val last = keyframes.lastOrNull()
         if (last != null) {
             val dist = candidate.camCenter.distanceTo(last.camCenter)
             val cosAngle = candidate.viewDir.dot(last.viewDir).coerceIn(-1f, 1f)
             val angleDeg = (acos(cosAngle) * (180.0 / PI)).toFloat()
-            if (dist < 0.08f && angleDeg < 7.5f) return
+            if (dist < 0.045f && angleDeg < 6.0f) return
         }
         if (keyframes.size >= maxKeyframes) {
             keyframes.removeFirst()
@@ -559,120 +761,22 @@ class MonocularMvsDepthEstimator(
         keyframes.addLast(candidate)
     }
 
-    /**
-     * Mobile3DRecon Section 4.1 (Eqs. 1–4):
-     * S(t, t') = exp(-(b - 0.6)^2 / 0.2^2) * max(10° / alpha, 1)
-     */
     private fun selectTopTwoReferenceKeyframes(current: Keyframe): List<Pair<Keyframe, Float>> {
         if (keyframes.isEmpty()) return emptyList()
         val scored = ArrayList<Pair<Keyframe, Float>>(keyframes.size)
         for (kf in keyframes) {
             val baseline = current.camCenter.distanceTo(kf.camCenter)
-            if (baseline < 0.06f || baseline > 1.85f) continue
+            if (baseline < 0.035f || baseline > 2.2f) continue
             val cosAlpha = current.viewDir.dot(kf.viewDir).coerceIn(-1f, 1f)
             val alphaDeg = (acos(cosAlpha) * (180.0 / PI)).toFloat().coerceAtLeast(0.5f)
-            if (alphaDeg > 42f) continue
+            if (alphaDeg > 48f) continue
 
-            val baselineScore = exp(-((baseline - 0.6f) * (baseline - 0.6f)) / (0.2f * 0.2f))
+            val baselineScore = exp(-((baseline - 0.5f) * (baseline - 0.5f)) / (0.28f * 0.28f))
             val overlapScore = min(4.0f, max(10f / alphaDeg, 1.0f))
             val score = baselineScore * overlapScore
             scored.add(kf to score)
         }
         scored.sortByDescending { it.second }
         return scored.take(2)
-    }
-
-    private fun extractDownscaledKeyframe(
-        cameraImage: Image,
-        cameraPose: Pose,
-        intrinsics: CameraIntrinsics
-    ): Keyframe? {
-        val srcW = cameraImage.width
-        val srcH = cameraImage.height
-        val yPlane = cameraImage.planes.getOrNull(0) ?: return null
-        val uPlane = cameraImage.planes.getOrNull(1)
-        val vPlane = cameraImage.planes.getOrNull(2)
-        if (srcW < 16 || srcH < 16) return null
-
-        val w = mvsWidth
-        val h = mvsHeight
-        val luma = ByteArray(w * h)
-        val rgb = IntArray(w * h)
-
-        for (y in 0 until h) {
-            val sv = ((y.toFloat() / h) * (srcH - 1)).toInt().coerceIn(0, srcH - 1)
-            val yRow = sv * yPlane.rowStride
-            val uvRow = sv / 2
-            for (x in 0 until w) {
-                val su = ((x.toFloat() / w) * (srcW - 1)).toInt().coerceIn(0, srcW - 1)
-                val yIdx = yRow + su * yPlane.pixelStride
-                val yv = if (yIdx < yPlane.buffer.limit()) yPlane.buffer.get(yIdx).toInt() and 0xFF else 128
-                val idx = y * w + x
-                luma[idx] = yv.toByte()
-
-                var r = yv
-                var g = yv
-                var b = yv
-                if (uPlane != null && vPlane != null) {
-                    val uvCol = su / 2
-                    val uIdx = uvRow * uPlane.rowStride + uvCol * uPlane.pixelStride
-                    val vIdx = uvRow * vPlane.rowStride + uvCol * vPlane.pixelStride
-                    if (uIdx < uPlane.buffer.limit() && vIdx < vPlane.buffer.limit()) {
-                        val uv = (uPlane.buffer.get(uIdx).toInt() and 0xFF) - 128
-                        val vv = (vPlane.buffer.get(vIdx).toInt() and 0xFF) - 128
-                        r = (yv + 1.402f * vv).toInt().coerceIn(0, 255)
-                        g = (yv - 0.344136f * uv - 0.714136f * vv).toInt().coerceIn(0, 255)
-                        b = (yv + 1.772f * uv).toInt().coerceIn(0, 255)
-                    }
-                }
-                rgb[idx] = (r shl 16) or (g shl 8) or b
-            }
-        }
-
-        // Precompute 3x3 Census Transform bitmask for illumination-invariant matching
-        val census = ByteArray(w * h)
-        for (y in 1 until h - 1) {
-            val row = y * w
-            for (x in 1 until w - 1) {
-                val center = luma[row + x].toInt() and 0xFF
-                var bits = 0
-                var bit = 0
-                for (dy in -1..1) {
-                    val nRow = (y + dy) * w
-                    for (dx in -1..1) {
-                        if (dx == 0 && dy == 0) continue
-                        val neighbor = luma[nRow + x + dx].toInt() and 0xFF
-                        if (neighbor > center) bits = bits or (1 shl bit)
-                        bit++
-                    }
-                }
-                census[row + x] = bits.toByte()
-            }
-        }
-
-        val camToWorld = FloatArray(16)
-        cameraPose.toMatrix(camToWorld, 0)
-        val worldToCam = FloatArray(16)
-        Matrix.invertM(worldToCam, 0, camToWorld, 0)
-
-        val imageDims = intrinsics.imageDimensions
-        val sx = w.toFloat() / imageDims[0].coerceAtLeast(1).toFloat()
-        val sy = h.toFloat() / imageDims[1].coerceAtLeast(1).toFloat()
-
-        return Keyframe(
-            width = w,
-            height = h,
-            luma = luma,
-            census = census,
-            rgbPacked = rgb,
-            camToWorld = camToWorld,
-            worldToCam = worldToCam,
-            camCenter = Vec3(cameraPose.tx(), cameraPose.ty(), cameraPose.tz()),
-            viewDir = Vec3(-cameraPose.zAxis[0], -cameraPose.zAxis[1], -cameraPose.zAxis[2]).normalized(),
-            fx = intrinsics.focalLength[0] * sx,
-            fy = intrinsics.focalLength[1] * sy,
-            cx = intrinsics.principalPoint[0] * sx,
-            cy = intrinsics.principalPoint[1] * sy
-        )
     }
 }

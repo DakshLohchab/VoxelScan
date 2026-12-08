@@ -22,16 +22,18 @@ import kotlin.random.Random
  * Unifies:
  * 1. [MonocularMvsDepthEstimator]: Hybrid ARCore 16-bit Depth (primary) + Mobile3DRecon
  *    Multi-View SGM (fallback) + RGB Edge-Guided Joint Bilateral Refinement.
- * 2. [ScalableTsdfVolume]: 4 cm Scalable Hash TSDF with 8-corner cube rollback, dynamic
- *    object removal (visibility carving), and ARCore plane-prior reinforcement.
- * 3. [IncrementalMarchingCubes]: Real-time dirty-cube Marching Cubes with cross-cube edge
- *    vertex welding, smooth area-weighted normals, and Taubin surface polish.
+ * 2. [ScalableTsdfVolume]: Boundary-safe 4 cm Scalable Hash TSDF with grazing-safe dynamic
+ *    object carving, ARCore plane-prior reinforcement, sparse feature seeding, and 360° coverage.
+ * 3. [SurfaceMeshGenerator]: Full 256-case Marching Cubes engine supporting real-time dirty-cube
+ *    live preview AND export-ready gap closure, floor/wall completion, floating-noise removal,
+ *    and feature-aware edge-preserving Taubin smoothing.
  * 4. [MeshExporters]: Exports Blender-ready `.glb` (glTF 2.0), `.obj`, `.ply`, poses JSON,
  *    and smooth shaded thumbnail PNG.
  */
 class VoxelPointCloudAccumulator(
     val voxelSizeMeters: Float = 0.04f,
-    truncationMeters: Float = 0.12f
+    truncationMeters: Float = 0.12f,
+    private val meshConfig: SurfaceMeshConfig = SurfaceMeshConfig()
 ) {
     data class BuildResult(
         val plyFile: File,
@@ -47,7 +49,8 @@ class VoxelPointCloudAccumulator(
     data class FrameIngestResult(
         val depthSource: DepthSourceMode,
         val meanLuma: Float?,
-        val meshChanged: Boolean
+        val meshChanged: Boolean,
+        val coverage: RoomCoverageState
     )
 
     private val lock = Any()
@@ -56,16 +59,19 @@ class VoxelPointCloudAccumulator(
         voxelSizeMeters = voxelSizeMeters,
         truncationMeters = truncationMeters
     )
-    private val marchingCubes = IncrementalMarchingCubes(minCornerWeight = 0.45f)
+    private val surfaceMeshGenerator = SurfaceMeshGenerator(defaultConfig = meshConfig)
 
     private val poseHistory = ArrayList<CameraPoseRecord>(256)
     private val latestPlanes = LinkedHashMap<Int, DetectedPlane3D>()
     private var liveMeshSnapshot: GpuMeshSnapshot = GpuMeshSnapshot.EMPTY
     private var activeDepthSource: DepthSourceMode = DepthSourceMode.ARCORE_DEPTH
+    private var latestCoverage: RoomCoverageState = RoomCoverageState()
+    private var lastCameraOrigin: Vec3 = Vec3(0f, 1.4f, 0f)
+    private var coverageTickCounter = 0
 
     fun pointCount(): Int = synchronized(lock) { tsdfVolume.voxelCount() }
 
-    fun triangleCount(): Int = synchronized(lock) { marchingCubes.triangleCount() }
+    fun triangleCount(): Int = synchronized(lock) { surfaceMeshGenerator.liveTriangleCount() }
 
     fun poseCount(): Int = synchronized(lock) { poseHistory.size }
 
@@ -75,6 +81,8 @@ class VoxelPointCloudAccumulator(
 
     fun snapshotLiveMesh(): GpuMeshSnapshot = synchronized(lock) { liveMeshSnapshot }
 
+    fun snapshotCoverage(): RoomCoverageState = synchronized(lock) { latestCoverage }
+
     fun snapshotDetectedPlanes(): List<DetectedPlane3D> = synchronized(lock) {
         latestPlanes.values.toList()
     }
@@ -82,16 +90,18 @@ class VoxelPointCloudAccumulator(
     fun clear() = synchronized(lock) {
         depthEstimator.clear()
         tsdfVolume.clear()
-        marchingCubes.clear()
+        surfaceMeshGenerator.clear()
         poseHistory.clear()
         latestPlanes.clear()
         liveMeshSnapshot = GpuMeshSnapshot.EMPTY
+        latestCoverage = RoomCoverageState()
+        coverageTickCounter = 0
     }
 
     /**
      * Extracts ARCore tracked horizontal/vertical Plane polygons (Floors, Tabletops, Walls)
-     * and gently reinforces them into the TSDF volume while actively scanning so textureless
-     * flat walls, floors, and desks remain crisp and hole-free.
+     * and reinforces them into the TSDF volume while actively scanning so textureless flat
+     * walls, floors, and desks remain solid and continuous.
      */
     fun ingestArCorePlanes(planes: Collection<Plane>, recordIntoMesh: Boolean): List<DetectedPlane3D> {
         val activePlanes = planes.filter {
@@ -148,12 +158,12 @@ class VoxelPointCloudAccumulator(
                 if (recordIntoMesh && worldPoly.size >= 3) {
                     val normal = Vec3(pose.yAxis[0], pose.yAxis[1], pose.yAxis[2]).normalized()
                     val (r, g, b) = when (role) {
-                        PlaneRole.FLOOR -> Triple(112f, 126f, 142f)
+                        PlaneRole.FLOOR -> Triple(118f, 128f, 140f)
                         PlaneRole.TABLE_SURFACE -> Triple(164f, 134f, 102f)
                         PlaneRole.WALL -> Triple(176f, 184f, 196f)
                         PlaneRole.CEILING -> Triple(196f, 202f, 212f)
                     }
-                    tsdfVolume.reinforcePlanePolygon(detected, normal, r, g, b, priorWeight = 0.50f)
+                    tsdfVolume.reinforcePlanePolygon(detected, normal, r, g, b, priorWeight = 0.55f)
                     dirty = true
                 }
             }
@@ -161,68 +171,63 @@ class VoxelPointCloudAccumulator(
 
         if (dirty) {
             synchronized(lock) {
-                if (marchingCubes.updateDirtyCubes(tsdfVolume)) {
-                    liveMeshSnapshot = marchingCubes.buildWeldedSnapshot(smoothIterations = 0)
+                if (surfaceMeshGenerator.updateIncremental(tsdfVolume)) {
+                    liveMeshSnapshot = surfaceMeshGenerator.buildLivePreviewMesh()
                 }
+                refreshCoverageLocked(force = true)
             }
         }
         return extracted
     }
 
     /**
-     * Hybrid Depth Ingestion (Mobile3DRecon Sec. 4 & 5):
-     * 1. Primary: ARCore 16-bit depth + RGB Edge-Guided Joint Bilateral Refinement.
-     * 2. Fallback: Mobile3DRecon Monocular Multi-View SGM (Top-2 Keyframes + Census + 8-path SGM
-     *    + Drory confidence filtering) whenever ARCore Depth is unavailable or sparse.
-     * 3. Integrates refined depth into 4 cm Scalable Hash TSDF with 8-corner rollback & visibility carving.
-     * 4. Runs Incremental Marching Cubes on dirty cubes and refreshes [liveMeshSnapshot].
+     * Seeds initial voxels from ARCore sparse feature points (and hit-test points) so even phones
+     * without Depth API immediately grow live 3D surfaces while Monocular MVS SGM warms up.
      */
-    fun ingestArCoreHybridFrame(
-        depthImage: Image?,
-        cameraImage: Image?,
-        cameraPose: Pose,
-        intrinsics: CameraIntrinsics,
-        timestampNs: Long
-    ): FrameIngestResult {
-        val refinedFrame: RefinedDepthFrame? = when {
-            depthImage != null -> {
-                depthEstimator.processArCoreDepthFrame(
-                    depthImage = depthImage,
-                    cameraImage = cameraImage,
-                    cameraPose = cameraPose,
-                    intrinsics = intrinsics,
-                    targetMaxWidth = 144
-                ) ?: if (cameraImage != null) {
-                    depthEstimator.estimateMonocularMvsDepth(cameraImage, cameraPose, intrinsics)
-                } else null
+    fun ingestArCoreFeaturePoints(pointsWorldXyz: FloatArray, pointCount: Int, cameraOrigin: Vec3): RoomCoverageState {
+        if (pointCount <= 0) return snapshotCoverage()
+        return synchronized(lock) {
+            lastCameraOrigin = cameraOrigin
+            tsdfVolume.seedFromFeaturePoints(pointsWorldXyz, pointCount, lastCameraOrigin)
+            if (surfaceMeshGenerator.updateIncremental(tsdfVolume)) {
+                liveMeshSnapshot = surfaceMeshGenerator.buildLivePreviewMesh()
             }
-            cameraImage != null -> {
-                depthEstimator.estimateMonocularMvsDepth(cameraImage, cameraPose, intrinsics)
-            }
-            else -> null
+            refreshCoverageLocked(force = true)
+            latestCoverage
         }
+    }
 
-        if (refinedFrame == null) {
-            return FrameIngestResult(
+    /**
+     * Thread-Safe Hybrid Depth Ingestion (Mobile3DRecon Sec. 4 & 5):
+     * Accepts a pure-JVM [CapturedArFramePacket] already copied on the ARCore frame thread:
+     * 1. Primary: ARCore 16-bit depth (smooth or raw) + RGB Edge-Guided Joint Bilateral Refinement.
+     * 2. Fallback: Mobile3DRecon Monocular Multi-View SGM whenever ARCore Depth is unavailable.
+     * 3. Integrates into boundary-safe 4 cm Scalable Hash TSDF.
+     * 4. Runs [SurfaceMeshGenerator.updateIncremental] and refreshes [liveMeshSnapshot] + coverage.
+     */
+    fun ingestCapturedArPacket(packet: CapturedArFramePacket): FrameIngestResult {
+        val refinedFrame = depthEstimator.processCapturedPacket(packet)
+            ?: return FrameIngestResult(
                 depthSource = activeDepthSource,
-                meanLuma = null,
-                meshChanged = false
+                meanLuma = packet.meanLuma,
+                meshChanged = false,
+                coverage = snapshotCoverage()
             )
-        }
 
         synchronized(lock) {
             activeDepthSource = refinedFrame.source
+            lastCameraOrigin = Vec3(packet.tx, packet.ty, packet.tz)
             if (poseHistory.size < 2000) {
                 poseHistory.add(
                     CameraPoseRecord(
-                        timestampNs = timestampNs,
-                        tx = cameraPose.tx(),
-                        ty = cameraPose.ty(),
-                        tz = cameraPose.tz(),
-                        qx = cameraPose.qx(),
-                        qy = cameraPose.qy(),
-                        qz = cameraPose.qz(),
-                        qw = cameraPose.qw(),
+                        timestampNs = packet.timestampNs,
+                        tx = packet.tx,
+                        ty = packet.ty,
+                        tz = packet.tz,
+                        qx = packet.qx,
+                        qy = packet.qy,
+                        qz = packet.qz,
+                        qw = packet.qw,
                         fx = refinedFrame.fx,
                         fy = refinedFrame.fy,
                         cx = refinedFrame.cx,
@@ -232,24 +237,26 @@ class VoxelPointCloudAccumulator(
             }
 
             tsdfVolume.integrateDepthFrame(refinedFrame)
-            val changed = marchingCubes.updateDirtyCubes(tsdfVolume)
+            val changed = surfaceMeshGenerator.updateIncremental(tsdfVolume)
             if (changed) {
-                liveMeshSnapshot = marchingCubes.buildWeldedSnapshot(smoothIterations = 0)
+                liveMeshSnapshot = surfaceMeshGenerator.buildLivePreviewMesh()
             }
+            refreshCoverageLocked(force = true)
             return FrameIngestResult(
                 depthSource = refinedFrame.source,
                 meanLuma = refinedFrame.meanLuma,
-                meshChanged = changed
+                meshChanged = changed,
+                coverage = latestCoverage
             )
         }
     }
 
     /**
-     * Fallback architectural room sweep used ONLY on emulators or non-ARCore devices.
-     * Synthesizes a real calibrated depth frame and pushes it through the exact same
-     * Mobile3DRecon 4 cm Scalable Hash TSDF + Incremental Marching Cubes pipeline!
+     * Opt-in Demo Room sweep (used ONLY when explicitly chosen by the user on devices without
+     * ARCore support). Sweeps walls, furniture, AND downward floor pitch so even demo scans
+     * demonstrate complete hole-free TSDF + SurfaceMeshGenerator reconstruction.
      */
-    fun ingestSimulatedRoomSweep(stepIndex: Int, roomVariant: Int = 0) {
+    fun ingestSimulatedRoomSweep(stepIndex: Int, roomVariant: Int = 0): RoomCoverageState {
         val angleRad = (stepIndex * 11.25f) * (PI.toFloat() / 180f)
         val rng = Random(stepIndex * 7919 + roomVariant * 31)
 
@@ -263,13 +270,15 @@ class VoxelPointCloudAccumulator(
 
         val w = 72
         val h = 54
-        val fx = 52f
-        val fy = 52f
+        val fx = 46f
+        val fy = 46f
         val cx = w * 0.5f
         val cy = h * 0.5f
 
-        // Build OpenGL camera-to-world pose matrix looking outward along (cos(yaw), -0.14, sin(yaw))
-        val lookDir = Vec3(cos(angleRad), -0.16f, sin(angleRad)).normalized()
+        // Alternate pitch gently between walls/desk (-0.14) and floor sweep (-0.54) so the entire
+        // room floor including the center rug is observed cleanly!
+        val pitchY = if (stepIndex % 3 == 0) -0.54f else -0.14f
+        val lookDir = Vec3(cos(angleRad), pitchY, sin(angleRad)).normalized()
         val worldUp = Vec3(0f, 1f, 0f)
         val right = lookDir.cross(worldUp).normalized()
         val up = right.cross(lookDir).normalized()
@@ -292,7 +301,6 @@ class VoxelPointCloudAccumulator(
             val ny = -(py - cy) / fy
             for (px in 0 until w) {
                 val nx = (px - cx) / fx
-                // Ray direction in camera space is (nx, ny, -1), normalized
                 val worldDir = Vec3(
                     right.x * nx + up.x * ny - back.x,
                     right.y * nx + up.y * ny - back.y,
@@ -306,7 +314,6 @@ class VoxelPointCloudAccumulator(
                 )
                 if (hit != null) {
                     val idx = py * w + px
-                    // Convert ray length t to camera-space Z depth (-camZ)
                     val rayCamZ = abs(worldDir.dot(lookDir)).coerceAtLeast(0.25f)
                     val zDepth = hit.second * rayCamZ + (rng.nextFloat() - 0.5f) * 0.004f
                     depth[idx] = zDepth.coerceIn(0.25f, 4.9f)
@@ -333,8 +340,9 @@ class VoxelPointCloudAccumulator(
             meanLuma = 148f
         )
 
-        synchronized(lock) {
+        return synchronized(lock) {
             activeDepthSource = DepthSourceMode.SIMULATION
+            lastCameraOrigin = Vec3(camX, camY, camZ)
             if (poseHistory.size < 1200) {
                 poseHistory.add(
                     CameraPoseRecord(
@@ -346,33 +354,51 @@ class VoxelPointCloudAccumulator(
                 )
             }
             tsdfVolume.integrateDepthFrame(simFrame)
-            if (marchingCubes.updateDirtyCubes(tsdfVolume)) {
-                liveMeshSnapshot = marchingCubes.buildWeldedSnapshot(smoothIterations = 0)
+            if (surfaceMeshGenerator.updateIncremental(tsdfVolume)) {
+                liveMeshSnapshot = surfaceMeshGenerator.buildLivePreviewMesh()
             }
+            refreshCoverageLocked(force = true)
+            latestCoverage
         }
     }
 
     /**
-     * Finalizes the Mobile3DRecon TSDF mesh with gentle volume-preserving Taubin smoothing
-     * and smooth area-weighted vertex normals, then exports:
+     * Finalizes the TSDF voxel grid into a complete, gap-closed, noise-filtered, edge-preserved
+     * 3D triangle mesh via [SurfaceMeshGenerator.generateExportMesh], then exports:
      * - `.ply` (with smooth normals & RGB)
      * - `.glb` (Binary glTF 2.0 for Blender & ARCore/Filament placement)
      * - `.obj` (Wavefront OBJ with vertex colors & normals for Blender/CAD)
      * - `_poses.json` (camera trajectory manifest)
      * - `_thumb.png` (smooth depth-sorted shaded preview)
      */
-    fun buildModelAndExport(outputDir: File, scanId: String): BuildResult {
+    fun buildModelAndExport(
+        outputDir: File,
+        scanId: String,
+        onProgress: ((String) -> Unit)? = null
+    ): BuildResult {
         if (!outputDir.exists()) outputDir.mkdirs()
 
-        val finalMesh: GpuMeshSnapshot
+        val volumeCopy: ScalableTsdfVolume
+        val planesCopy: List<DetectedPlane3D>
         val posesCopy: List<CameraPoseRecord>
         synchronized(lock) {
-            marchingCubes.updateDirtyCubes(tsdfVolume)
-            finalMesh = marchingCubes.buildWeldedSnapshot(smoothIterations = 2)
-            liveMeshSnapshot = finalMesh
+            volumeCopy = tsdfVolume.deepCopy()
+            planesCopy = latestPlanes.values.toList()
             posesCopy = poseHistory.toList()
         }
 
+        val finalMesh = surfaceMeshGenerator.generateExportMesh(
+            volume = volumeCopy,
+            detectedPlanes = planesCopy,
+            config = meshConfig,
+            onProgress = onProgress
+        )
+
+        synchronized(lock) {
+            liveMeshSnapshot = finalMesh
+        }
+
+        onProgress?.invoke("Exporting GLB, OBJ & PLY 3D files…")
         val plyFile = File(outputDir, "$scanId.ply")
         MeshExporters.writePly(plyFile, finalMesh)
 
@@ -410,6 +436,16 @@ class VoxelPointCloudAccumulator(
             pointCount = finalMesh.vertexCount,
             triangleCount = finalMesh.triangleCount,
             bounds = finalMesh.bounds
+        )
+    }
+
+    private fun refreshCoverageLocked(force: Boolean) {
+        coverageTickCounter++
+        if (!force && coverageTickCounter % 3 != 0) return
+        latestCoverage = tsdfVolume.computeRoomCoverage(
+            planes = latestPlanes.values.toList(),
+            triangleCount = surfaceMeshGenerator.liveTriangleCount(),
+            referenceOrigin = lastCameraOrigin
         )
     }
 

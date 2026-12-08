@@ -34,14 +34,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LayersClear
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -60,6 +63,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -70,6 +74,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -79,6 +84,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -91,16 +97,17 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.render.GpuMeshGlRenderer
 import com.example.render.createGpuMeshSurfaceView
+import com.example.spatial.ArCoreAvailabilityHelper
 import com.example.spatial.CaptureMode
 import com.example.spatial.DepthSourceMode
 import com.example.spatial.GpuMeshSnapshot
 import com.example.spatial.LiveMeshOverlayMode
+import com.example.spatial.RoomCoverageState
 import com.example.spatial.SemanticCategory
 import com.example.spatial.SemanticObject3D
 import com.example.spatial.TrackingHealth
 import com.example.spatial.Vec3
 import com.example.vision.ArProjectionUtils
-import com.google.ar.core.Config
 import com.google.ar.core.Frame
 import com.google.ar.core.Session
 import io.github.sceneview.ar.ARScene
@@ -118,14 +125,31 @@ fun ScannerScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val activity = remember(context) { ArCoreAvailabilityHelper.findActivity(context) }
     val numFmt = remember { NumberFormat.getIntegerInstance(Locale.US) }
 
     var viewportSize by remember { mutableStateOf(IntSize(1, 1)) }
     var showFinishDialog by remember { mutableStateOf(false) }
+    var arInstallReady by remember(context) {
+        mutableStateOf(ArCoreAvailabilityHelper.isInstalledNow(context))
+    }
+    var requestedInstallOnce by remember { mutableStateOf(false) }
+    var resumeTrigger by remember { mutableStateOf(0) }
     var roomTitleDraft by remember {
         mutableStateOf(
-            "Studio Scan ${SimpleDateFormat("HH:mm", Locale.US).format(Date())}"
+            "Room Scan ${SimpleDateFormat("HH:mm", Locale.US).format(Date())}"
         )
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                resumeTrigger++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(state.capturePhase, state.savedScanId) {
@@ -134,9 +158,34 @@ fun ScannerScreen(
         }
     }
 
-    val hasCameraPermission = remember(context) {
+    val hasCameraPermission = remember(context, resumeTrigger) {
         ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
+    }
+
+    // Verify Google Play Services for AR install/update cleanly before mounting ARScene
+    LaunchedEffect(state.captureMode, state.arRetryCounter, hasCameraPermission, resumeTrigger) {
+        if (state.captureMode == CaptureMode.ARCORE_DEPTH && hasCameraPermission) {
+            val check = ArCoreAvailabilityHelper.ensureArCoreInstalled(
+                activity = activity,
+                userRequestedInstall = !requestedInstallOnce
+            )
+            when (check) {
+                ArCoreAvailabilityHelper.InstallCheckResult.Ready -> {
+                    arInstallReady = true
+                }
+                ArCoreAvailabilityHelper.InstallCheckResult.InstallRequested -> {
+                    requestedInstallOnce = true
+                    arInstallReady = false
+                }
+                is ArCoreAvailabilityHelper.InstallCheckResult.Unavailable -> {
+                    arInstallReady = false
+                    viewModel.onArSessionFailed(check.reason)
+                }
+            }
+        } else {
+            arInstallReady = false
+        }
     }
 
     Box(
@@ -145,39 +194,60 @@ fun ScannerScreen(
             .background(MaterialTheme.colorScheme.background)
             .onSizeChanged { viewportSize = it }
     ) {
-        // 1. Live ARCore ARScene OR CameraX Preview + Fallback Backdrop
-        if (state.captureMode == CaptureMode.ARCORE_DEPTH && hasCameraPermission) {
-            ArCoreLiveViewport(
-                onFrame = { session, frame ->
-                    viewModel.onArCoreFrame(
-                        session = session,
-                        frame = frame,
-                        viewportWidth = viewportSize.width.toFloat().coerceAtLeast(1f),
-                        viewportHeight = viewportSize.height.toFloat().coerceAtLeast(1f)
+        // 1. Live Real-Room ARCore ARScene (NEVER bind CameraX in ARCORE_DEPTH mode — it steals the back camera lock!)
+        if (state.captureMode == CaptureMode.ARCORE_DEPTH) {
+            if (hasCameraPermission && arInstallReady && state.arSessionError == null) {
+                key(state.arRetryCounter) {
+                    ArCoreLiveViewport(
+                        onFrame = { session, frame ->
+                            viewModel.onArCoreFrame(
+                                session = session,
+                                frame = frame,
+                                viewportWidth = viewportSize.width.toFloat().coerceAtLeast(1f),
+                                viewportHeight = viewportSize.height.toFloat().coerceAtLeast(1f)
+                            )
+                        },
+                        onArSessionFailed = { reason ->
+                            viewModel.onArSessionFailed(reason)
+                        }
                     )
-                },
-                onArUnavailable = viewModel::switchToSimulationFallback
-            )
+                }
+            } else {
+                // Dark studio backdrop while Play Services for AR initializes or error card is shown
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(MaterialTheme.colorScheme.background)
+                )
+            }
         } else {
+            // Explicit opt-in Demo Room mode only
             if (hasCameraPermission) {
                 CameraXPreviewBackdrop()
             }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(MaterialTheme.colorScheme.background.copy(alpha = if (hasCameraPermission) 0.56f else 1f))
+                    .background(
+                        MaterialTheme.colorScheme.background.copy(
+                            alpha = if (hasCameraPermission) 0.56f else 1f
+                        )
+                    )
             )
         }
 
-        // 2. Live Translucent OpenGL ES 3.0 Growing Marching Cubes Mesh Overlay (Mobile3DRecon Fig. 1 & 8)
-        LiveGpuMeshArOverlay(
-            mesh = state.liveMesh,
-            overlayMode = state.liveMeshOverlayMode,
-            viewMatrix = state.cameraViewMatrix,
-            projMatrix = state.cameraProjMatrix,
-            fallbackSweepAngleRad = state.sweepAngleRad,
-            modifier = Modifier.fillMaxSize()
-        )
+        // 2. Live Translucent OpenGL ES 3.0 Growing Marching Cubes Mesh Overlay
+        // Mounted ONLY once real geometry exists so ARScene owns the display surface cleanly at startup
+        if (!state.liveMesh.isEmpty && state.liveMeshOverlayMode != LiveMeshOverlayMode.OFF) {
+            LiveGpuMeshArOverlay(
+                mesh = state.liveMesh,
+                overlayMode = state.liveMeshOverlayMode,
+                viewMatrix = state.cameraViewMatrix,
+                projMatrix = state.cameraProjMatrix,
+                fallbackSweepAngleRad = state.sweepAngleRad,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
 
         // 3. Lightweight LiDAR Reticle & Opt-In Semantic Labels Overlay
         ScannerReticleAndLabelsOverlay(
@@ -191,7 +261,22 @@ fun ScannerScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        // 4. Top Floating Telemetry HUD (Back + Tracking Status + Live Mesh Toggle + Detect Toggle)
+        // 4. Transparent ARCore Recovery Card (NEVER silently falls into fake room!)
+        if (state.arSessionError != null) {
+            ArCoreRecoveryOverlayCard(
+                reason = state.arSessionError.orEmpty(),
+                onRetryArCore = {
+                    requestedInstallOnce = false
+                    viewModel.retryArSession()
+                },
+                onUseDemoRoom = viewModel::switchToExplicitDemoRoom,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 24.dp)
+            )
+        }
+
+        // 5. Top Floating Telemetry HUD + Live Room Coverage Checklist & 360° Gap Radar
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -333,7 +418,15 @@ fun ScannerScreen(
                 )
             }
 
-            if (state.statusNotice != null) {
+            // Live Room Coverage Checklist + 360° Gap Radar Ring (shown during scanning / paused)
+            if (state.capturePhase == CapturePhase.SCANNING || state.capturePhase == CapturePhase.PAUSED) {
+                LiveRoomCoverageCard(
+                    coverage = state.roomCoverage,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("scanner_coverage_card")
+                )
+            } else if (state.statusNotice != null && state.arSessionError == null) {
                 Surface(
                     color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
                     shape = CircleShape,
@@ -350,7 +443,7 @@ fun ScannerScreen(
             }
         }
 
-        // 5. Bottom Floating Capture Dock
+        // 6. Bottom Floating Capture Dock
         Surface(
             color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
             shape = RoundedCornerShape(24.dp),
@@ -414,6 +507,7 @@ fun ScannerScreen(
                     CapturePhase.IDLE, CapturePhase.ERROR -> {
                         Button(
                             onClick = viewModel::startScan,
+                            enabled = state.arSessionError == null,
                             shape = RoundedCornerShape(14.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = MaterialTheme.colorScheme.primary,
@@ -507,9 +601,11 @@ fun ScannerScreen(
                             )
                             Spacer(modifier = Modifier.width(12.dp))
                             Text(
-                                text = "Smoothing TSDF mesh & exporting GLB / OBJ / PLY…",
+                                text = state.buildProgressLabel,
                                 style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -522,11 +618,11 @@ fun ScannerScreen(
         AlertDialog(
             onDismissRequest = { showFinishDialog = false },
             containerColor = MaterialTheme.colorScheme.surface,
-            title = { Text("Build & Export 3D Mesh") },
+            title = { Text("Build Complete 3D Mesh") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "${numFmt.format(state.triangleCount)} Marching Cubes triangles from ${numFmt.format(state.pointCount)} TSDF voxels ready for GPU viewing and Blender (.glb / .obj) export.",
+                        text = "${state.roomCoverage.coveragePercent}% room coverage · ${numFmt.format(state.triangleCount)} live triangles from ${numFmt.format(state.pointCount)} TSDF voxels. SurfaceMeshGenerator will close gaps, complete floor/walls, remove floating noise, and export GLB/OBJ/PLY.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -558,6 +654,191 @@ fun ScannerScreen(
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun LiveRoomCoverageCard(
+    coverage: RoomCoverageState,
+    modifier: Modifier = Modifier
+) {
+    val emerald = MaterialTheme.colorScheme.secondary
+    val amber = MaterialTheme.colorScheme.tertiary
+    val borderAccent = if (coverage.isCompleteEnough) emerald.copy(alpha = 0.65f)
+    else MaterialTheme.colorScheme.outlineVariant
+
+    Surface(
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, borderAccent),
+        modifier = modifier
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // 360° 8-Sector Wall Coverage Radar Ring (Emerald = scanned, Amber = gap)
+            Box(
+                modifier = Modifier.size(44.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val strokeW = 4.5.dp.toPx()
+                    val pad = strokeW * 0.6f
+                    val arcSize = Size(size.width - pad * 2, size.height - pad * 2)
+                    val topLeft = Offset(pad, pad)
+                    for (sector in 0 until 8) {
+                        val covered = (coverage.sectorMask and (1 shl sector)) != 0
+                        val startDeg = sector * 45f - 90f + 4f
+                        drawArc(
+                            color = if (covered) emerald else amber.copy(alpha = 0.42f),
+                            startAngle = startDeg,
+                            sweepAngle = 37f,
+                            useCenter = false,
+                            topLeft = topLeft,
+                            size = arcSize,
+                            style = Stroke(width = strokeW, cap = StrokeCap.Round)
+                        )
+                    }
+                }
+                Text(
+                    text = "${coverage.coveragePercent}%",
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                    color = if (coverage.isCompleteEnough) emerald else MaterialTheme.colorScheme.onSurface
+                )
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    CoverageCheckPill("Floor", coverage.floorReady, Modifier.weight(1f))
+                    CoverageCheckPill("Walls ${coverage.wallSectorsCovered}/8", coverage.wallsReady, Modifier.weight(1.25f))
+                    CoverageCheckPill("Items", coverage.surfacesReady, Modifier.weight(1f))
+                    CoverageCheckPill("Detail", coverage.densityReady, Modifier.weight(1f))
+                }
+                Text(
+                    text = coverage.guidanceHint,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (coverage.isCompleteEnough) emerald else amber,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CoverageCheckPill(
+    label: String,
+    done: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val accent = if (done) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
+    val bg = if (done) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+
+    Surface(
+        color = bg,
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(
+            0.8.dp,
+            if (done) MaterialTheme.colorScheme.secondary.copy(alpha = 0.65f)
+            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+        ),
+        modifier = modifier
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            if (done) {
+                Icon(
+                    imageVector = Icons.Filled.CheckCircle,
+                    contentDescription = null,
+                    tint = accent,
+                    modifier = Modifier.size(11.dp)
+                )
+                Spacer(modifier = Modifier.width(3.dp))
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                color = accent,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Clip
+            )
+        }
+    }
+}
+
+@Composable
+private fun ArCoreRecoveryOverlayCard(
+    reason: String,
+    onRetryArCore: () -> Unit,
+    onUseDemoRoom: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.95f),
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.7f)),
+        modifier = modifier.testTag("arcore_recovery_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Icon(
+                imageVector = Icons.Filled.WarningAmber,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.tertiary,
+                modifier = Modifier.size(32.dp)
+            )
+            Text(
+                text = "ARCore Camera Needs Attention",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = reason,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Button(
+                onClick = onRetryArCore,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("retry_arcore_button")
+            ) {
+                Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Retry Real-Room ARCore")
+            }
+            OutlinedButton(
+                onClick = onUseDemoRoom,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(46.dp)
+                    .testTag("opt_in_demo_room_button")
+            ) {
+                Text("Preview Demo Room Instead")
+            }
+        }
     }
 }
 
@@ -628,24 +909,20 @@ private fun LiveGpuMeshArOverlay(
 @Composable
 private fun ArCoreLiveViewport(
     onFrame: (Session, Frame) -> Unit,
-    onArUnavailable: () -> Unit
+    onArSessionFailed: (String) -> Unit
 ) {
     val engine = rememberEngine()
     ARScene(
         modifier = Modifier.fillMaxSize(),
         engine = engine,
-        planeRenderer = false, // Live Marching Cubes GPU mesh replaces noisy dot planes
+        planeRenderer = false, // Live SurfaceMeshGenerator GPU mesh replaces noisy dot planes
         sessionConfiguration = { session, config ->
-            config.depthMode = if (session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
-                Config.DepthMode.AUTOMATIC
-            } else {
-                Config.DepthMode.DISABLED
-            }
-            config.lightEstimationMode = Config.LightEstimationMode.ENVIRONMENTAL_HDR
-            config.planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
+            ArCoreAvailabilityHelper.configureSafeArSession(session, config)
         },
-        onSessionFailed = {
-            onArUnavailable()
+        onSessionFailed = { exception ->
+            val msg = exception.localizedMessage?.takeIf { it.isNotBlank() }
+                ?: "ARCore session could not start (${exception.javaClass.simpleName}). Make sure Google Play Services for AR is updated and camera access is allowed."
+            onArSessionFailed(msg)
         },
         onSessionUpdated = { session, frame ->
             onFrame(session, frame)
@@ -656,16 +933,30 @@ private fun ArCoreLiveViewport(
 @Composable
 private fun CameraXPreviewBackdrop() {
     val lifecycleOwner = LocalLifecycleOwner.current
+    val context = LocalContext.current
+    var boundProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            try {
+                boundProvider?.unbindAll()
+            } catch (_: Throwable) {
+            }
+            boundProvider = null
+        }
+    }
+
     AndroidView(
         modifier = Modifier.fillMaxSize(),
         factory = { ctx ->
             val previewView = PreviewView(ctx).apply {
                 scaleType = PreviewView.ScaleType.FILL_CENTER
             }
-            val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
+            val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
             cameraProviderFuture.addListener({
                 try {
                     val provider = cameraProviderFuture.get()
+                    boundProvider = provider
                     val preview = Preview.Builder().build().also {
                         it.surfaceProvider = previewView.surfaceProvider
                     }
@@ -714,7 +1005,6 @@ private fun ScannerReticleAndLabelsOverlay(
         val cy = size.height * 0.5f
         val reticleRadius = size.minDimension * 0.16f
 
-        // Subtle center LiDAR alignment reticle
         drawCircle(
             color = cyan.copy(alpha = if (isScanning) pulse * 0.35f else 0.16f),
             radius = reticleRadius,
@@ -722,7 +1012,6 @@ private fun ScannerReticleAndLabelsOverlay(
             style = Stroke(width = 1.5.dp.toPx())
         )
 
-        // Opt-in semantic object labels ONLY when Detect Objects is toggled ON
         if (detectObjectsEnabled && isArCoreMode && viewMatrix != null && projMatrix != null) {
             for (obj in detectedObjects) {
                 val screenCenter = ArProjectionUtils.projectWorldPointWithArMatrix(
@@ -780,17 +1069,17 @@ private fun TrackingStatusPill(
     isScanning: Boolean
 ) {
     val depthTag = when (depthSource) {
-        DepthSourceMode.ARCORE_DEPTH -> "Depth"
+        DepthSourceMode.ARCORE_DEPTH -> "AR Depth"
         DepthSourceMode.MONOCULAR_SGM -> "MVS SGM"
-        DepthSourceMode.SIMULATION -> "Sim TSDF"
+        DepthSourceMode.SIMULATION -> "Demo"
     }
     val (label, dotColor) = when (health) {
-        TrackingHealth.OPTIMAL -> "TSDF · $depthTag" to MaterialTheme.colorScheme.secondary
+        TrackingHealth.OPTIMAL -> "Live · $depthTag" to MaterialTheme.colorScheme.secondary
         TrackingHealth.MOVE_SLOWLY -> stringResource(R.string.tracking_move_slowly) to MaterialTheme.colorScheme.tertiary
         TrackingHealth.LOW_LIGHT -> stringResource(R.string.tracking_low_light) to MaterialTheme.colorScheme.error
-        TrackingHealth.INSUFFICIENT_FEATURES -> "Aim at surfaces" to MaterialTheme.colorScheme.tertiary
+        TrackingHealth.INSUFFICIENT_FEATURES -> "Aim at room surfaces" to MaterialTheme.colorScheme.tertiary
         TrackingHealth.INITIALIZING -> "Tracking…" to MaterialTheme.colorScheme.primary
-        TrackingHealth.SIMULATION_FALLBACK -> "TSDF Sim Mode" to MaterialTheme.colorScheme.tertiary
+        TrackingHealth.SIMULATION_FALLBACK -> "Demo Room" to MaterialTheme.colorScheme.tertiary
     }
 
     Surface(

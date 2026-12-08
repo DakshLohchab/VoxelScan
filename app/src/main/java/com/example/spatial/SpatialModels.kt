@@ -344,3 +344,35 @@ data class MeasurementPointPair(
     val end: Vec3,
     val distanceMeters: Float
 )
+
+/**
+ * Live room scanning coverage telemetry used to highlight unscanned gaps (floor, 360° wall sectors,
+ * mid-height furniture surfaces, and mesh detail density) while scanning.
+ */
+data class RoomCoverageState(
+    val floorReady: Boolean = false,
+    val wallsReady: Boolean = false,
+    val surfacesReady: Boolean = false,
+    val densityReady: Boolean = false,
+    val wallSectorsCovered: Int = 0, // out of 8 radial 45° sectors
+    val sectorMask: Int = 0,         // bitmask of 8 sectors (bit i = 45° sector around room center)
+    val coveragePercent: Int = 0,
+    val guidanceHint: String = "Slowly sweep the floor and lower walls first"
+) {
+    val isCompleteEnough: Boolean
+        get() = floorReady && wallSectorsCovered >= 6 && densityReady
+}
+
+/**
+ * Configuration for [SurfaceMeshGenerator] Marching Cubes extraction and mesh completion.
+ */
+data class SurfaceMeshConfig(
+    val minCornerWeight: Float = 0.35f,
+    val enableGapClosure: Boolean = true,
+    val enableFloorWallCompletion: Boolean = true,
+    val minIslandTriangles: Int = 18,
+    val edgePreservingSmoothIterations: Int = 2,
+    val sharpEdgeCosThreshold: Float = 0.65f,
+    val maxActiveCubes: Int = 85_000
+)
+

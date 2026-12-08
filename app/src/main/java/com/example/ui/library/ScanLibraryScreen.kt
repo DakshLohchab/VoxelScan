@@ -749,12 +749,7 @@ private fun EmptyLibraryState(modifier: Modifier = Modifier) {
 }
 
 private fun isArCoreDepthCapable(context: Context): Boolean {
-    return try {
-        val availability = ArCoreApk.getInstance().checkAvailability(context)
-        availability == ArCoreApk.Availability.SUPPORTED_INSTALLED
-    } catch (_: Throwable) {
-        false
-    }
+    return com.example.spatial.ArCoreAvailabilityHelper.isArCoreLikelySupported(context)
 }
 
 private fun shareScanFile(context: Context, scan: ScanEntity) {

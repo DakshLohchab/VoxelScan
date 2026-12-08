@@ -34,8 +34,10 @@ import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.DoorFront
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Navigation
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -49,7 +51,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -84,6 +88,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.spatial.ArCoreAvailabilityHelper
 import com.example.spatial.CaptureMode
 import com.example.spatial.DetectedPlane3D
 import com.example.spatial.PlaneRole
@@ -92,7 +97,6 @@ import com.example.spatial.SemanticObject3D
 import com.example.spatial.TrackingHealth
 import com.example.spatial.Vec3
 import com.example.vision.ArProjectionUtils
-import com.google.ar.core.Config
 import com.google.ar.core.Plane
 import io.github.sceneview.ar.ARSceneView
 import io.github.sceneview.ar.node.AnchorNode
@@ -113,9 +117,44 @@ fun ArViewerScreen(
     var arSceneViewRef by remember { mutableStateOf<ARSceneView?>(null) }
     val activeAnchorNodes = remember { mutableStateListOf<AnchorNode>() }
 
-    val hasCameraPermission = remember(context) {
+    val activity = remember(context) { ArCoreAvailabilityHelper.findActivity(context) }
+    var arInstallReady by remember(context) {
+        mutableStateOf(ArCoreAvailabilityHelper.isInstalledNow(context))
+    }
+    var requestedInstallOnce by remember { mutableStateOf(false) }
+    var resumeTrigger by remember { mutableStateOf(0) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                resumeTrigger++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val hasCameraPermission = remember(context, resumeTrigger) {
         ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
+    }
+
+    LaunchedEffect(state.captureMode, state.arRetryCounter, hasCameraPermission, resumeTrigger) {
+        if (state.captureMode == CaptureMode.ARCORE_DEPTH && hasCameraPermission) {
+            when (val res = ArCoreAvailabilityHelper.ensureArCoreInstalled(activity, !requestedInstallOnce)) {
+                ArCoreAvailabilityHelper.InstallCheckResult.Ready -> arInstallReady = true
+                ArCoreAvailabilityHelper.InstallCheckResult.InstallRequested -> {
+                    requestedInstallOnce = true
+                    arInstallReady = false
+                }
+                is ArCoreAvailabilityHelper.InstallCheckResult.Unavailable -> {
+                    arInstallReady = false
+                    viewModel.onArSessionFailed(res.reason)
+                }
+            }
+        } else {
+            arInstallReady = false
+        }
     }
 
     // Cleanup Filament ARSceneView resources on leave
@@ -162,41 +201,47 @@ fun ArViewerScreen(
             .background(MaterialTheme.colorScheme.background)
             .onSizeChanged { viewportSize = it }
     ) {
-        // 1. Live ARSceneView (Filament + ARCore) OR CameraX/Studio Fallback
-        if (state.captureMode == CaptureMode.ARCORE_DEPTH && hasCameraPermission) {
-            AndroidView(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .testTag("ar_scene_view"),
-                factory = { ctx ->
-                    ARSceneView(ctx).apply {
-                        lifecycle = lifecycleOwner.lifecycle
-                        planeRenderer.isEnabled = true
-                        configureSession { session, config ->
-                            config.depthMode =
-                                if (session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
-                                    Config.DepthMode.AUTOMATIC
-                                } else {
-                                    Config.DepthMode.DISABLED
+        // 1. Live ARSceneView (Filament + ARCore) — NEVER bind CameraX in ARCORE_DEPTH mode!
+        if (state.captureMode == CaptureMode.ARCORE_DEPTH) {
+            if (hasCameraPermission && arInstallReady && state.arSessionError == null) {
+                key(state.arRetryCounter) {
+                    AndroidView(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("ar_scene_view"),
+                        factory = { ctx ->
+                            ARSceneView(ctx).apply {
+                                lifecycle = lifecycleOwner.lifecycle
+                                planeRenderer.isEnabled = true
+                                configureSession { session, config ->
+                                    ArCoreAvailabilityHelper.configureSafeArSession(session, config)
                                 }
-                            config.planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
-                            config.lightEstimationMode = Config.LightEstimationMode.ENVIRONMENTAL_HDR
+                                onSessionFailed = { ex ->
+                                    viewModel.onArSessionFailed(
+                                        ex.localizedMessage?.takeIf { it.isNotBlank() }
+                                            ?: "ARCore failed to initialize (${ex.javaClass.simpleName})."
+                                    )
+                                }
+                                onSessionUpdated = { session, frame ->
+                                    viewModel.onArFrame(
+                                        session = session,
+                                        frame = frame,
+                                        viewportWidth = width.toFloat().coerceAtLeast(1f),
+                                        viewportHeight = height.toFloat().coerceAtLeast(1f)
+                                    )
+                                }
+                                arSceneViewRef = this
+                            }
                         }
-                        onSessionFailed = {
-                            viewModel.switchToSimulationFallback()
-                        }
-                        onSessionUpdated = { session, frame ->
-                            viewModel.onArFrame(
-                                session = session,
-                                frame = frame,
-                                viewportWidth = width.toFloat().coerceAtLeast(1f),
-                                viewportHeight = height.toFloat().coerceAtLeast(1f)
-                            )
-                        }
-                        arSceneViewRef = this
-                    }
+                    )
                 }
-            )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(MaterialTheme.colorScheme.background)
+                )
+            }
         } else {
             if (hasCameraPermission) {
                 ArFallbackCameraPreview()
@@ -210,6 +255,55 @@ fun ArViewerScreen(
                         )
                     )
             )
+        }
+
+        if (state.arSessionError != null) {
+            Surface(
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.95f),
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.7f)),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 24.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.WarningAmber,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.tertiary,
+                        modifier = Modifier.size(30.dp)
+                    )
+                    Text("ARCore Needs Attention", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        text = state.arSessionError.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Button(
+                        onClick = {
+                            requestedInstallOnce = false
+                            viewModel.retryArSession()
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(46.dp)
+                    ) {
+                        Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Retry ARCore")
+                    }
+                    OutlinedButton(
+                        onClick = viewModel::switchToSimulationFallback,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(44.dp)
+                    ) {
+                        Text("Open Demo Preview")
+                    }
+                }
+            }
         }
 
         // 2. Tap-to-Place AR 3D Anchor & Shaded Plane / Semantic / Wayfinding Overlay
@@ -847,16 +941,30 @@ private fun ArSpatialCanvasOverlay(
 @Composable
 private fun ArFallbackCameraPreview() {
     val lifecycleOwner = LocalLifecycleOwner.current
+    val context = LocalContext.current
+    var boundProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            try {
+                boundProvider?.unbindAll()
+            } catch (_: Throwable) {
+            }
+            boundProvider = null
+        }
+    }
+
     AndroidView(
         modifier = Modifier.fillMaxSize(),
         factory = { ctx ->
             val previewView = PreviewView(ctx).apply {
                 scaleType = PreviewView.ScaleType.FILL_CENTER
             }
-            val future = ProcessCameraProvider.getInstance(ctx)
+            val future = ProcessCameraProvider.getInstance(context)
             future.addListener({
                 try {
                     val provider = future.get()
+                    boundProvider = provider
                     val preview = Preview.Builder().build().also {
                         it.surfaceProvider = previewView.surfaceProvider
                     }

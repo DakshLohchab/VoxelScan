@@ -11,6 +11,7 @@ import com.example.spatial.DepthSourceMode
 import com.example.spatial.DetectedPlane3D
 import com.example.spatial.GpuMeshSnapshot
 import com.example.spatial.LiveMeshOverlayMode
+import com.example.spatial.RoomCoverageState
 import com.example.spatial.SemanticObject3D
 import com.example.spatial.TrackingHealth
 import com.example.spatial.Vec3
@@ -64,6 +65,7 @@ data class ScannerUiState(
     val liveMesh: GpuMeshSnapshot = GpuMeshSnapshot.EMPTY,
     val liveMeshOverlayMode: LiveMeshOverlayMode = LiveMeshOverlayMode.SHADED,
     val detectedPlanes: List<DetectedPlane3D> = emptyList(),
+    val roomCoverage: RoomCoverageState = RoomCoverageState(),
     val cameraViewMatrix: FloatArray? = null,
     val cameraProjMatrix: FloatArray? = null,
     val cameraPos: Vec3 = Vec3(0f, 1.35f, 1.8f),
@@ -72,6 +74,9 @@ data class ScannerUiState(
     val isRunningDeepVision: Boolean = false,
     val detectedObjects: List<SemanticObject3D> = emptyList(),
     val statusNotice: String? = null,
+    val buildProgressLabel: String = "Running Marching Cubes & gap closure…",
+    val arSessionError: String? = null,
+    val arRetryCounter: Int = 0,
     val savedScanId: String? = null,
     val errorMessage: String? = null
 )
@@ -83,7 +88,7 @@ class SpatialScannerViewModel(
     private val hybridVisionPipeline: HybridVisionPipeline = HybridVisionPipeline()
 ) : ViewModel() {
 
-    // Balanced 4 cm TSDF + Incremental Marching Cubes engine (confirmed by user)
+    // Balanced 4 cm Scalable Hash TSDF + SurfaceMeshGenerator Marching Cubes engine
     private val accumulator = VoxelPointCloudAccumulator(
         voxelSizeMeters = 0.04f,
         truncationMeters = 0.12f
@@ -93,13 +98,17 @@ class SpatialScannerViewModel(
         ScannerUiState(
             captureMode = if (arCoreSupported) CaptureMode.ARCORE_DEPTH else CaptureMode.SIMULATION_FALLBACK,
             depthSourceMode = if (arCoreSupported) DepthSourceMode.ARCORE_DEPTH else DepthSourceMode.SIMULATION,
-            trackingHealth = if (arCoreSupported) TrackingHealth.INITIALIZING else TrackingHealth.SIMULATION_FALLBACK
+            trackingHealth = if (arCoreSupported) TrackingHealth.INITIALIZING else TrackingHealth.SIMULATION_FALLBACK,
+            arSessionError = if (!arCoreSupported) {
+                "ARCore is not supported on this device. You can retry or preview the Demo Room."
+            } else null
         )
     )
     val uiState: StateFlow<ScannerUiState> = _uiState.asStateFlow()
 
     private var lastFrameIngestMs = 0L
     private var lastPlaneSyncMs = 0L
+    private var lastFeatureSeedMs = 0L
     private var lastMlKitMs = 0L
     private val ingestBusy = AtomicBoolean(false)
     private val mlKitBusy = AtomicBoolean(false)
@@ -126,8 +135,13 @@ class SpatialScannerViewModel(
             it.copy(
                 capturePhase = CapturePhase.SCANNING,
                 liveMesh = accumulator.snapshotLiveMesh(),
+                roomCoverage = accumulator.snapshotCoverage(),
                 errorMessage = null,
-                statusNotice = "4 cm TSDF Marching Cubes active — pan smoothly across surfaces"
+                statusNotice = if (it.captureMode == CaptureMode.ARCORE_DEPTH) {
+                    "Scanning real room — sweep floor first, then pan 360°"
+                } else {
+                    "Demo Room preview active"
+                }
             )
         }
         startTimerLoop()
@@ -164,13 +178,51 @@ class SpatialScannerViewModel(
         }
     }
 
-    fun switchToSimulationFallback() {
-        if (_uiState.value.captureMode == CaptureMode.SIMULATION_FALLBACK) return
+    /**
+     * Records a real ARCore session startup failure transparently WITHOUT silently dropping
+     * the user into a fake demo room. The user can tap Retry ARCore or explicitly opt into Demo Room.
+     */
+    fun onArSessionFailed(reason: String) {
+        Log.w(SCANNER_TAG, "ARCore session error: $reason")
+        timerJob?.cancel()
+        _uiState.update {
+            it.copy(
+                arSessionError = reason,
+                trackingHealth = TrackingHealth.INITIALIZING,
+                capturePhase = if (it.capturePhase == CapturePhase.SCANNING) CapturePhase.PAUSED else it.capturePhase
+            )
+        }
+    }
+
+    /**
+     * Retries real-room ARCore initialization by remounting ARScene with a fresh session.
+     */
+    fun retryArSession() {
+        simulatorJob?.cancel()
+        _uiState.update {
+            it.copy(
+                captureMode = CaptureMode.ARCORE_DEPTH,
+                depthSourceMode = DepthSourceMode.ARCORE_DEPTH,
+                trackingHealth = TrackingHealth.INITIALIZING,
+                arSessionError = null,
+                errorMessage = null,
+                arRetryCounter = it.arRetryCounter + 1,
+                statusNotice = "Initializing real-room ARCore camera…"
+            )
+        }
+    }
+
+    /**
+     * Strictly explicit opt-in Demo Room preview (never triggered silently on physical phones).
+     */
+    fun switchToExplicitDemoRoom() {
         _uiState.update {
             it.copy(
                 captureMode = CaptureMode.SIMULATION_FALLBACK,
                 depthSourceMode = DepthSourceMode.SIMULATION,
-                trackingHealth = TrackingHealth.SIMULATION_FALLBACK
+                trackingHealth = TrackingHealth.SIMULATION_FALLBACK,
+                arSessionError = null,
+                statusNotice = "Demo Room mode selected — tap Start Scan to preview"
             )
         }
         if (_uiState.value.capturePhase == CapturePhase.SCANNING) {
@@ -236,13 +288,14 @@ class SpatialScannerViewModel(
     }
 
     /**
-     * Mobile3DRecon Real-Time Front-End -> Back-End Bridge:
+     * Real-Room ARCore Front-End -> Mobile3DRecon TSDF + SurfaceMeshGenerator Back-End Bridge:
      * 1. Extracts live 6DoF ARCore view & projection matrices every frame so the translucent
      *    OpenGL ES 3.0 mesh overlay locks tightly onto physical furniture and walls.
      * 2. Periodically reinforces ARCore horizontal/vertical planes into the TSDF volume.
-     * 3. Dispatches keyframes (~4–5 Hz) to the background thread for Hybrid Depth
+     * 3. Seeds sparse ARCore feature points on early keyframes when dense depth is still warming up.
+     * 4. Dispatches keyframes (~4–5 Hz) to background threads for Hybrid Depth
      *    (ARCore 16-bit Depth + Mobile3DRecon Multi-View SGM fallback + Edge-Guided Refinement)
-     *    -> Scalable Hash TSDF + Dynamic Object Removal -> Incremental Marching Cubes!
+     *    -> Boundary-Safe 4 cm Scalable Hash TSDF -> SurfaceMeshGenerator Incremental Marching Cubes!
      */
     fun onArCoreFrame(
         session: Session,
@@ -294,10 +347,25 @@ class SpatialScannerViewModel(
             _uiState.value.detectedPlanes
         }
 
+        val baseCoverage = accumulator.snapshotCoverage()
+        val displayCoverage = if (camera.trackingState != TrackingState.TRACKING && baseCoverage.coveragePercent == 0) {
+            val trackingHint = when (health) {
+                TrackingHealth.LOW_LIGHT -> "Too dark — turn on room lights for ARCore tracking"
+                TrackingHealth.MOVE_SLOWLY -> "Move slower so ARCore locks onto the room"
+                TrackingHealth.INSUFFICIENT_FEATURES -> "Aim at textured floor, desk, or wall corners"
+                else -> "Pan phone gently left & right to lock ARCore tracking…"
+            }
+            baseCoverage.copy(guidanceHint = trackingHint)
+        } else {
+            baseCoverage
+        }
+
         _uiState.update {
             it.copy(
                 trackingHealth = health,
+                arSessionError = null,
                 detectedPlanes = updatedPlanes,
+                roomCoverage = displayCoverage,
                 cameraViewMatrix = viewMatrix,
                 cameraProjMatrix = projMatrix,
                 cameraPos = camPos,
@@ -326,45 +394,101 @@ class SpatialScannerViewModel(
         }
 
         if (!isScanning) return
-        // Target Mobile3DRecon back-end cadence (~4–5 keyframes/sec) without blocking AR render loop
-        if (nowMs - lastFrameIngestMs < 200L) return
+
+        // Continuous ARCore 3D PointCloud seeding when Depth API is unavailable or warming up
+        val needsFeatureSeeding = accumulator.pointCount() < 12_000 ||
+            accumulator.activeDepthSource() != DepthSourceMode.ARCORE_DEPTH
+        if (needsFeatureSeeding && nowMs - lastFeatureSeedMs >= 320L) {
+            lastFeatureSeedMs = nowMs
+            try {
+                frame.acquirePointCloud().use { pc ->
+                    val buf = pc.points
+                    val totalPts = buf.remaining() / 4
+                    if (totalPts > 0) {
+                        val cap = totalPts.coerceAtMost(320)
+                        val xyz = FloatArray(cap * 3)
+                        var out = 0
+                        for (i in 0 until cap) {
+                            val x = buf.get(i * 4)
+                            val y = buf.get(i * 4 + 1)
+                            val z = buf.get(i * 4 + 2)
+                            val conf = buf.get(i * 4 + 3)
+                            if (conf >= 0.25f) {
+                                xyz[out * 3] = x
+                                xyz[out * 3 + 1] = y
+                                xyz[out * 3 + 2] = z
+                                out++
+                            }
+                        }
+                        if (out > 0) {
+                            val camOriginCopy = camPos
+                            viewModelScope.launch(Dispatchers.Default) {
+                                val cov = accumulator.ingestArCoreFeaturePoints(xyz, out, camOriginCopy)
+                                _uiState.update { cur ->
+                                    cur.copy(
+                                        roomCoverage = cov,
+                                        pointCount = accumulator.pointCount(),
+                                        triangleCount = accumulator.triangleCount(),
+                                        liveMesh = accumulator.snapshotLiveMesh()
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
+        // Target Mobile3DRecon back-end cadence (~5 keyframes/sec) without blocking AR render loop
+        if (nowMs - lastFrameIngestMs < 190L) return
         if (!ingestBusy.compareAndSet(false, true)) return
         lastFrameIngestMs = nowMs
 
-        val depthImg = try {
-            frame.acquireDepthImage16Bits()
-        } catch (_: Throwable) {
-            try {
-                frame.acquireRawDepthImage16Bits()
+        // CRITICAL: Copy native ARCore depth + camera buffers & intrinsics SYNCHRONOUSLY on the
+        // ARCore frame thread and close native Images IMMEDIATELY so background threads NEVER
+        // access expired/closed ARCore handles!
+        var depthImg: android.media.Image? = null
+        var camImg: android.media.Image? = null
+        val capturedPacket = try {
+            depthImg = try {
+                frame.acquireDepthImage16Bits()
+            } catch (_: Throwable) {
+                try {
+                    frame.acquireRawDepthImage16Bits()
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+            camImg = try {
+                frame.acquireCameraImage()
             } catch (_: Throwable) {
                 null
             }
-        }
-        val camImg = try {
-            frame.acquireCameraImage()
-        } catch (_: Throwable) {
+            com.example.spatial.MonocularMvsDepthEstimator.capturePacketOnArThread(
+                depthImage = depthImg,
+                cameraImage = camImg,
+                cameraPose = camera.pose,
+                intrinsics = camera.imageIntrinsics,
+                timestampNs = frame.timestamp
+            )
+        } catch (t: Throwable) {
+            Log.w(SCANNER_TAG, "ARCore packet capture skipped", t)
             null
+        } finally {
+            try { depthImg?.close() } catch (_: Throwable) {}
+            try { camImg?.close() } catch (_: Throwable) {}
         }
 
-        if (depthImg == null && camImg == null) {
+        if (capturedPacket == null) {
             ingestBusy.set(false)
             return
         }
 
-        val framePose = camera.pose
-        val intrinsics = camera.imageIntrinsics
-        val frameTimestamp = frame.timestamp
-
         viewModelScope.launch(Dispatchers.Default) {
             try {
-                val res = accumulator.ingestArCoreHybridFrame(
-                    depthImage = depthImg,
-                    cameraImage = camImg,
-                    cameraPose = framePose,
-                    intrinsics = intrinsics,
-                    timestampNs = frameTimestamp
-                )
-                val updatedHealth = if (res.meanLuma != null && res.meanLuma < 30f) {
+                val res = accumulator.ingestCapturedArPacket(capturedPacket)
+                val updatedHealth = if (res.meanLuma != null && res.meanLuma < 28f) {
                     TrackingHealth.LOW_LIGHT
                 } else {
                     health
@@ -373,6 +497,7 @@ class SpatialScannerViewModel(
                     it.copy(
                         trackingHealth = updatedHealth,
                         depthSourceMode = res.depthSource,
+                        roomCoverage = res.coverage,
                         pointCount = accumulator.pointCount(),
                         triangleCount = accumulator.triangleCount(),
                         keyframeCount = accumulator.keyframeCount(),
@@ -381,10 +506,8 @@ class SpatialScannerViewModel(
                     )
                 }
             } catch (e: Throwable) {
-                Log.w(SCANNER_TAG, "Hybrid TSDF frame ingest skipped", e)
+                Log.w(SCANNER_TAG, "Hybrid TSDF packet ingest skipped", e)
             } finally {
-                try { depthImg?.close() } catch (_: Throwable) {}
-                try { camImg?.close() } catch (_: Throwable) {}
                 ingestBusy.set(false)
             }
         }
@@ -514,23 +637,42 @@ class SpatialScannerViewModel(
         deepVisionJob?.cancel()
 
         val cleanTitle = roomTitle.trim().ifBlank { "Room Scan" }.take(120)
-        _uiState.update { it.copy(capturePhase = CapturePhase.BUILDING, errorMessage = null) }
+        _uiState.update {
+            it.copy(
+                capturePhase = CapturePhase.BUILDING,
+                buildProgressLabel = "Preparing TSDF volume…",
+                errorMessage = null
+            )
+        }
 
         viewModelScope.launch {
             try {
                 if (accumulator.triangleCount() < 120 && _uiState.value.captureMode == CaptureMode.SIMULATION_FALLBACK) {
                     withContext(Dispatchers.Default) {
-                        for (s in 0 until 24) {
+                        for (s in 0 until 32) {
                             accumulator.ingestSimulatedRoomSweep(simStepIndex++, roomVariant)
                         }
                     }
+                }
+
+                if (accumulator.pointCount() < 16) {
+                    _uiState.update {
+                        it.copy(
+                            capturePhase = CapturePhase.PAUSED,
+                            errorMessage = "Not enough surface geometry captured yet — pan slowly over your floor and walls before tapping Build 3D."
+                        )
+                    }
+                    return@launch
                 }
 
                 val scanId = "scan_${UUID.randomUUID().toString().replace("-", "").take(12)}"
                 val buildResult = withContext(Dispatchers.Default) {
                     accumulator.buildModelAndExport(
                         outputDir = scanRepository.getScansDirectory(),
-                        scanId = scanId
+                        scanId = scanId,
+                        onProgress = { stage ->
+                            _uiState.update { it.copy(buildProgressLabel = stage) }
+                        }
                     )
                 }
 
@@ -596,7 +738,7 @@ class SpatialScannerViewModel(
         simulatorJob?.cancel()
         simulatorJob = viewModelScope.launch {
             while (isActive) {
-                withContext(Dispatchers.Default) {
+                val cov = withContext(Dispatchers.Default) {
                     accumulator.ingestSimulatedRoomSweep(simStepIndex++, roomVariant)
                 }
                 val angleRad = ((simStepIndex * 8.0f) % 360f) * (PI.toFloat() / 180f)
@@ -604,6 +746,7 @@ class SpatialScannerViewModel(
                     it.copy(
                         trackingHealth = TrackingHealth.SIMULATION_FALLBACK,
                         depthSourceMode = DepthSourceMode.SIMULATION,
+                        roomCoverage = cov,
                         pointCount = accumulator.pointCount(),
                         triangleCount = accumulator.triangleCount(),
                         keyframeCount = simStepIndex,

@@ -100,6 +100,7 @@ import com.example.render.MeshRayPicker
 import com.example.render.StudioCameraMatrices
 import com.example.render.StudioCameraState
 import com.example.render.createGpuMeshSurfaceView
+import com.example.spatial.ArCoreAvailabilityHelper
 import com.example.spatial.CameraControlMode
 import com.example.spatial.GpuMeshSnapshot
 import com.example.spatial.MeasurementPointPair
@@ -107,7 +108,6 @@ import com.example.spatial.RenderMode
 import com.example.spatial.SemanticCategory
 import com.example.spatial.SemanticObject3D
 import com.example.spatial.Vec3
-import com.google.ar.core.ArCoreApk
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -330,32 +330,38 @@ fun Viewer3DScreen(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
-                        shape = CircleShape,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("viewer_back_button")
                     ) {
-                        IconButton(
-                            onClick = onBack,
-                            modifier = Modifier.testTag("viewer_back_button")
+                        Surface(
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.size(40.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = "Back to library",
-                                tint = MaterialTheme.colorScheme.onSurface
-                            )
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                    contentDescription = "Back to library",
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     }
                     Surface(
                         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.86f),
                         shape = RoundedCornerShape(14.dp),
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier.weight(1f, fill = false)
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)) {
                             Text(
                                 text = state.scan?.title ?: "3D Scan",
                                 style = MaterialTheme.typography.titleSmall,
@@ -363,16 +369,18 @@ fun Viewer3DScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             state.scan?.let { s ->
+                                val tris = state.gpuMesh.triangleCount.takeIf { it > 0 } ?: s.triangleCount
+                                val trisStr = if (tris >= 1000) String.format(Locale.US, "%.1fk", tris / 1000f) else "$tris"
                                 Text(
                                     text = String.format(
                                         Locale.US,
-                                        "%.1f×%.1f×%.1fm · %d tris",
+                                        "%.1f×%.1f×%.1fm · %s",
                                         s.widthMeters,
                                         s.depthMeters,
                                         s.heightMeters,
-                                        state.gpuMesh.triangleCount.takeIf { it > 0 } ?: s.triangleCount
+                                        trisStr
                                     ),
-                                    style = MaterialTheme.typography.labelSmall,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                                     color = MaterialTheme.colorScheme.primary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
@@ -382,85 +390,107 @@ fun Viewer3DScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.width(6.dp))
-
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(0.dp)) {
                     // Export for Blender (.glb / .obj / .ply)
-                    Surface(
-                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
-                        shape = CircleShape,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+                    IconButton(
+                        onClick = { showExportSheet = true },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("viewer_export_button")
                     ) {
-                        IconButton(
-                            onClick = { showExportSheet = true },
-                            modifier = Modifier.testTag("viewer_export_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.IosShare,
-                                contentDescription = stringResource(R.string.export_mesh_cta),
-                                tint = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    }
-
-                    // View in AR button launching ArViewerScreen
-                    state.scan?.let { scan ->
                         Surface(
-                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.94f),
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
                             shape = CircleShape,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.7f))
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+                            modifier = Modifier.size(40.dp)
                         ) {
-                            IconButton(
-                                onClick = {
-                                    onOpenArViewer(scan.id, isArCoreAvailable(context))
-                                },
-                                modifier = Modifier.testTag("viewer_open_ar_button")
-                            ) {
+                            Box(contentAlignment = Alignment.Center) {
                                 Icon(
-                                    imageVector = Icons.Filled.CameraEnhance,
-                                    contentDescription = stringResource(R.string.view_in_ar_cta),
-                                    tint = MaterialTheme.colorScheme.secondary
+                                    imageVector = Icons.Filled.IosShare,
+                                    contentDescription = stringResource(R.string.export_mesh_cta),
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(19.dp)
                                 )
                             }
                         }
                     }
 
-                    Surface(
-                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
-                        shape = CircleShape,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                    ) {
+                    // View in AR button launching ArViewerScreen
+                    state.scan?.let { scan ->
                         IconButton(
                             onClick = {
-                                viewModel.focusOnObject(null)
-                                val b = state.gpuMesh.bounds
-                                val diag = max(max(b.width, b.depth), b.height).coerceIn(1.5f, 12f)
-                                rig = StudioCameraState(orbitDistance = (diag * 1.45f).coerceIn(2.2f, 14f))
+                                onOpenArViewer(scan.id, isArCoreAvailable(context))
                             },
-                            modifier = Modifier.testTag("viewer_reset_camera_button")
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("viewer_open_ar_button")
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.MyLocation,
-                                contentDescription = "Reset 3D camera",
-                                tint = MaterialTheme.colorScheme.onSurface
-                            )
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.94f),
+                                shape = CircleShape,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.7f)),
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Filled.CameraEnhance,
+                                        contentDescription = stringResource(R.string.view_in_ar_cta),
+                                        tint = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
+                            }
                         }
                     }
 
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.94f),
-                        shape = CircleShape,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.7f))
+                    IconButton(
+                        onClick = {
+                            viewModel.focusOnObject(null)
+                            val b = state.gpuMesh.bounds
+                            val diag = max(max(b.width, b.depth), b.height).coerceIn(1.5f, 12f)
+                            rig = StudioCameraState(orbitDistance = (diag * 1.45f).coerceIn(2.2f, 14f))
+                        },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("viewer_reset_camera_button")
                     ) {
-                        IconButton(
-                            onClick = { showAiSheet = true },
-                            modifier = Modifier.testTag("open_ai_inspector_button")
+                        Surface(
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.size(40.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.AutoAwesome,
-                                contentDescription = "Open AI Spatial Inspector",
-                                tint = MaterialTheme.colorScheme.primary
-                            )
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Filled.MyLocation,
+                                    contentDescription = "Reset 3D camera",
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    IconButton(
+                        onClick = { showAiSheet = true },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("open_ai_inspector_button")
+                    ) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.94f),
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)),
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Filled.AutoAwesome,
+                                    contentDescription = "Open AI Spatial Inspector",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -1258,10 +1288,5 @@ private fun safeFileStem(title: String?): String {
 }
 
 private fun isArCoreAvailable(context: Context): Boolean {
-    return try {
-        val availability = ArCoreApk.getInstance().checkAvailability(context)
-        availability.isSupported && availability != ArCoreApk.Availability.UNSUPPORTED_DEVICE_NOT_CAPABLE
-    } catch (_: Throwable) {
-        false
-    }
+    return ArCoreAvailabilityHelper.isArCoreLikelySupported(context)
 }
