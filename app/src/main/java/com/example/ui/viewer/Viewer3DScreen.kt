@@ -1,6 +1,10 @@
 package com.example.ui.viewer
 
 import android.content.Context
+import android.content.Intent
+import android.opengl.GLSurfaceView
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -14,6 +18,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -30,25 +35,34 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CameraEnhance
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DoorFront
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.MyLocation
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Straighten
 import androidx.compose.material.icons.filled.ViewInAr
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,9 +71,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -76,54 +88,38 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.render.GpuMeshGlRenderer
+import com.example.render.MeshRayPicker
+import com.example.render.StudioCameraMatrices
+import com.example.render.StudioCameraState
+import com.example.render.createGpuMeshSurfaceView
 import com.example.spatial.CameraControlMode
+import com.example.spatial.GpuMeshSnapshot
 import com.example.spatial.MeasurementPointPair
-import com.example.spatial.ReconstructedModel
 import com.example.spatial.RenderMode
 import com.example.spatial.SemanticCategory
 import com.example.spatial.SemanticObject3D
 import com.example.spatial.Vec3
 import com.google.ar.core.ArCoreApk
-import io.github.sceneview.Scene
-import io.github.sceneview.math.Position
-import io.github.sceneview.node.ModelNode
-import io.github.sceneview.rememberCameraNode
-import io.github.sceneview.rememberEngine
-import io.github.sceneview.rememberModelLoader
-import io.github.sceneview.rememberNodes
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
-import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.sin
 
-private data class CameraRigState(
-    val orbitYaw: Float = 0.65f,
-    val orbitPitch: Float = 0.48f,
-    val orbitDistance: Float = 6.2f,
-    val panX: Float = 0f,
-    val panY: Float = 0f,
-    val panZ: Float = 0f,
-    val fpEyeX: Float = 0f,
-    val fpEyeY: Float = 1.48f,
-    val fpEyeZ: Float = 1.6f,
-    val fpYaw: Float = 0f,
-    val fpPitch: Float = -0.06f
-)
-
-private data class ProjectedTriangle(
-    val a: Offset,
-    val b: Offset,
-    val c: Offset,
-    val depth: Float,
-    val color: Color
-)
-
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun Viewer3DScreen(
     viewModel: Viewer3DViewModel,
@@ -133,25 +129,67 @@ fun Viewer3DScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val haptics = LocalHapticFeedback.current
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
-    var rig by remember { mutableStateOf(CameraRigState()) }
+    var rig by remember { mutableStateOf(StudioCameraState()) }
     var viewportSize by remember { mutableStateOf(IntSize(1, 1)) }
     var showAiSheet by remember { mutableStateOf(false) }
+    var showExportSheet by remember { mutableStateOf(false) }
+    var pendingSaveFile by remember { mutableStateOf<File?>(null) }
 
     var joyX by remember { mutableFloatStateOf(0f) }
     var joyY by remember { mutableFloatStateOf(0f) }
 
+    // Auto-frame the camera nicely when the reconstructed mesh loads
+    LaunchedEffect(state.gpuMesh.version) {
+        if (!state.gpuMesh.isEmpty) {
+            val b = state.gpuMesh.bounds
+            val diag = max(max(b.width, b.depth), b.height).coerceIn(1.2f, 12f)
+            rig = rig.copy(
+                orbitDistance = (diag * 1.45f).coerceIn(2.0f, 14.0f),
+                fpEyeY = (b.minY + 1.42f).coerceIn(b.minY + 0.5f, b.maxY + 0.5f)
+            )
+        }
+    }
+
+    // Zero-permission Storage Access Framework (SAF) file saver for Blender exports
+    val saveDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("*/*")
+    ) { uri ->
+        val src = pendingSaveFile
+        pendingSaveFile = null
+        if (uri != null && src != null && src.exists()) {
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    try {
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            src.inputStream().use { input -> input.copyTo(out) }
+                        }
+                        true
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }
+                viewModel.setStatusBanner(
+                    if (ok) "Saved ${src.name} — ready to import in Blender"
+                    else "Could not save file to selected location"
+                )
+            }
+        }
+    }
+
     // Focus 3D Orbit camera smoothly on any selected Table / Pencil Box / Room Exit
-    LaunchedEffect(state.focusedObjectId, state.model) {
+    LaunchedEffect(state.focusedObjectId, state.gpuMesh.version) {
         val targetId = state.focusedObjectId ?: return@LaunchedEffect
-        val modelCenter = state.model?.bounds?.center ?: return@LaunchedEffect
+        if (state.gpuMesh.isEmpty) return@LaunchedEffect
+        val modelCenter = state.gpuMesh.bounds.center
         val targetObj = state.semanticObjects.firstOrNull { it.id == targetId } ?: return@LaunchedEffect
         rig = rig.copy(
             panX = targetObj.center.x - modelCenter.x,
             panY = targetObj.center.y - modelCenter.y,
             panZ = targetObj.center.z - modelCenter.z,
-            orbitDistance = if (targetObj.category == SemanticCategory.DESK_ITEM) 2.2f else 3.8f,
-            orbitPitch = 0.42f
+            orbitDistance = if (targetObj.category == SemanticCategory.DESK_ITEM) 2.0f else 3.6f,
+            orbitPitch = 0.40f
         )
     }
 
@@ -172,10 +210,6 @@ fun Viewer3DScreen(
         }
     }
 
-    val glbFile = remember(state.scan?.glbFilePath) {
-        state.scan?.glbFilePath?.let(::File)?.takeIf(File::exists)
-    }
-
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -188,25 +222,10 @@ fun Viewer3DScreen(
                 )
             )
     ) {
-        // 1. Primary 3D Viewport (Filament GLB or Shaded 3D Mesh / Point Cloud Engine)
-        if (glbFile != null) {
-            FilamentGlbViewport(
-                glbFile = glbFile,
-                modifier = Modifier.fillMaxSize()
-            )
-        } else if (state.model != null && state.model!!.points.isNotEmpty()) {
-            val model = state.model!!
-            Studio3DPointCloudViewport(
-                model = model,
-                renderMode = state.renderMode,
-                cameraMode = state.cameraMode,
-                rig = rig,
-                measurements = state.measurements,
-                semanticObjects = state.semanticObjects,
-                showSemanticOverlays = state.showSemanticOverlays,
-                focusedObjectId = state.focusedObjectId,
-                pendingMeasureStart = state.pendingMeasureStart,
-                isMeasureMode = state.isMeasureMode,
+        // 1. Hardware-Accelerated OpenGL ES 3.0 3D GPU Mesh Viewport (Zero dropped triangles!)
+        if (!state.gpuMesh.isEmpty) {
+            val gpuMesh = state.gpuMesh
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .onSizeChanged { viewportSize = it }
@@ -215,30 +234,30 @@ fun Viewer3DScreen(
                             if (state.cameraMode == CameraControlMode.ORBIT) {
                                 if (zoom != 1f) {
                                     rig = rig.copy(
-                                        orbitDistance = (rig.orbitDistance / zoom).coerceIn(1.1f, 22f)
+                                        orbitDistance = (rig.orbitDistance / zoom).coerceIn(0.8f, 24f)
                                     )
                                 } else {
                                     rig = rig.copy(
-                                        orbitYaw = rig.orbitYaw + pan.x * 0.0085f,
-                                        orbitPitch = (rig.orbitPitch + pan.y * 0.0065f).coerceIn(-1.25f, 1.45f)
+                                        orbitYaw = rig.orbitYaw - pan.x * 0.0085f,
+                                        orbitPitch = (rig.orbitPitch + pan.y * 0.0065f).coerceIn(-1.32f, 1.48f)
                                     )
                                 }
                             } else {
                                 rig = rig.copy(
-                                    fpYaw = rig.fpYaw + pan.x * 0.0065f,
+                                    fpYaw = rig.fpYaw - pan.x * 0.0065f,
                                     fpPitch = (rig.fpPitch - pan.y * 0.0055f).coerceIn(-1.1f, 1.1f)
                                 )
                             }
                         }
                     }
-                    .pointerInput(state.isMeasureMode, rig, state.cameraMode, model) {
+                    .pointerInput(state.isMeasureMode, rig, state.cameraMode, gpuMesh.version) {
                         detectTapGestures { tapOffset ->
                             if (state.isMeasureMode) {
-                                val picked = pickNearestWorldPoint(
+                                val picked = MeshRayPicker.pickSurfacePoint(
                                     tap = tapOffset,
-                                    width = viewportSize.width.toFloat(),
-                                    height = viewportSize.height.toFloat(),
-                                    model = model,
+                                    viewportWidth = viewportSize.width.toFloat(),
+                                    viewportHeight = viewportSize.height.toFloat(),
+                                    mesh = gpuMesh,
                                     rig = rig,
                                     cameraMode = state.cameraMode
                                 )
@@ -249,7 +268,28 @@ fun Viewer3DScreen(
                             }
                         }
                     }
-            )
+            ) {
+                OpenGlStudioMeshViewport(
+                    mesh = gpuMesh,
+                    rig = rig,
+                    cameraMode = state.cameraMode,
+                    renderMode = state.renderMode,
+                    modifier = Modifier.fillMaxSize()
+                )
+
+                // Synchronized 2D HUD Overlay for 3D Measurements & Opt-In Semantic Boxes/Labels
+                StudioHudAnnotationOverlay(
+                    mesh = gpuMesh,
+                    rig = rig,
+                    cameraMode = state.cameraMode,
+                    measurements = state.measurements,
+                    semanticObjects = state.semanticObjects,
+                    showSemanticOverlays = state.showSemanticOverlays,
+                    focusedObjectId = state.focusedObjectId,
+                    pendingMeasureStart = state.pendingMeasureStart,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
         } else if (state.isLoadingModel) {
             Column(
                 modifier = Modifier.align(Alignment.Center),
@@ -258,14 +298,14 @@ fun Viewer3DScreen(
             ) {
                 CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                 Text(
-                    text = "Loading shaded 3D geometry…",
+                    text = "Uploading smooth 3D mesh to GPU…",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         } else {
             Text(
-                text = state.errorMessage ?: "No 3D geometry available.",
+                text = state.errorMessage ?: "No 3D mesh geometry available.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier
@@ -274,12 +314,12 @@ fun Viewer3DScreen(
             )
         }
 
-        // 2. Top Floating HUD Bar (Back + Title + Reset + View in AR + AI Inspector)
+        // 2. Top Floating HUD Bar (Back + Title + AR + Export + Reset + AI Inspector)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .padding(horizontal = 10.dp, vertical = 10.dp)
                 .align(Alignment.TopCenter),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -290,7 +330,7 @@ fun Viewer3DScreen(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.weight(1f)
                 ) {
                     Surface(
@@ -318,7 +358,7 @@ fun Viewer3DScreen(
                         Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
                             Text(
                                 text = state.scan?.title ?: "3D Scan",
-                                style = MaterialTheme.typography.titleMedium,
+                                style = MaterialTheme.typography.titleSmall,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -330,7 +370,7 @@ fun Viewer3DScreen(
                                         s.widthMeters,
                                         s.depthMeters,
                                         s.heightMeters,
-                                        s.triangleCount
+                                        state.gpuMesh.triangleCount.takeIf { it > 0 } ?: s.triangleCount
                                     ),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.primary,
@@ -344,33 +384,42 @@ fun Viewer3DScreen(
 
                 Spacer(modifier = Modifier.width(6.dp))
 
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    // Export for Blender (.glb / .obj / .ply)
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+                    ) {
+                        IconButton(
+                            onClick = { showExportSheet = true },
+                            modifier = Modifier.testTag("viewer_export_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.IosShare,
+                                contentDescription = stringResource(R.string.export_mesh_cta),
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+
                     // View in AR button launching ArViewerScreen
                     state.scan?.let { scan ->
                         Surface(
                             color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.94f),
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.7f)),
-                            onClick = {
-                                onOpenArViewer(scan.id, isArCoreAvailable(context))
-                            },
-                            modifier = Modifier.testTag("viewer_open_ar_button")
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.7f))
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            IconButton(
+                                onClick = {
+                                    onOpenArViewer(scan.id, isArCoreAvailable(context))
+                                },
+                                modifier = Modifier.testTag("viewer_open_ar_button")
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.CameraEnhance,
                                     contentDescription = stringResource(R.string.view_in_ar_cta),
-                                    tint = MaterialTheme.colorScheme.secondary,
-                                    modifier = Modifier.size(17.dp)
-                                )
-                                Text(
-                                    text = "AR",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.secondary
+                                    tint = MaterialTheme.colorScheme.secondary
                                 )
                             }
                         }
@@ -384,7 +433,9 @@ fun Viewer3DScreen(
                         IconButton(
                             onClick = {
                                 viewModel.focusOnObject(null)
-                                rig = CameraRigState()
+                                val b = state.gpuMesh.bounds
+                                val diag = max(max(b.width, b.depth), b.height).coerceIn(1.5f, 12f)
+                                rig = StudioCameraState(orbitDistance = (diag * 1.45f).coerceIn(2.2f, 14f))
                             },
                             modifier = Modifier.testTag("viewer_reset_camera_button")
                         ) {
@@ -398,26 +449,17 @@ fun Viewer3DScreen(
 
                     Surface(
                         color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.94f),
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)),
-                        onClick = { showAiSheet = true },
-                        modifier = Modifier.testTag("open_ai_inspector_button")
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.7f))
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        IconButton(
+                            onClick = { showAiSheet = true },
+                            modifier = Modifier.testTag("open_ai_inspector_button")
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.AutoAwesome,
                                 contentDescription = "Open AI Spatial Inspector",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(17.dp)
-                            )
-                            Text(
-                                text = "AI",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary
+                                tint = MaterialTheme.colorScheme.primary
                             )
                         }
                     }
@@ -427,8 +469,8 @@ fun Viewer3DScreen(
             // Status banner / measurement hint
             val bannerText = state.statusBanner
                 ?: if (state.isMeasureMode) {
-                    if (state.pendingMeasureStart == null) "Tap Point A on the 3D surface to measure"
-                    else "Tap Point B on the 3D surface to complete span"
+                    if (state.pendingMeasureStart == null) "Tap Point A on the 3D mesh to measure"
+                    else "Tap Point B on the 3D mesh to complete span"
                 } else null
 
             if (bannerText != null) {
@@ -458,12 +500,12 @@ fun Viewer3DScreen(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .navigationBarsPadding()
-                    .padding(start = 18.dp, bottom = 168.dp)
+                    .padding(start = 18.dp, bottom = 164.dp)
                     .testTag("walkthrough_joystick")
             )
         }
 
-        // 4. Bottom Floating Studio Control Dock
+        // 4. Bottom Floating Studio Control Dock (clean non-truncating labels!)
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -472,7 +514,6 @@ fun Viewer3DScreen(
                 .fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Quick "Find Object" & Opt-In Labels Row (only shown when scan has saved semantic objects)
             if (state.semanticObjects.isNotEmpty()) {
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -594,7 +635,7 @@ fun Viewer3DScreen(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // 4 Render Modes: Shaded Mesh (default) + Color Cloud + Wireframe + Height Map
+                    // Row 1: 4 GPU Shader Modes (Shaded / Clay / Wire / Height) — crisp single-line pills
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -604,16 +645,16 @@ fun Viewer3DScreen(
                             selected = state.renderMode == RenderMode.SHADED_SURFACE,
                             onClick = { viewModel.setRenderMode(RenderMode.SHADED_SURFACE) },
                             modifier = Modifier
-                                .weight(1.1f)
+                                .weight(1f)
                                 .testTag("render_mode_shaded")
                         )
                         RenderModeChip(
-                            label = stringResource(R.string.render_color),
-                            selected = state.renderMode == RenderMode.COLOR_CLOUD,
-                            onClick = { viewModel.setRenderMode(RenderMode.COLOR_CLOUD) },
+                            label = stringResource(R.string.render_clay),
+                            selected = state.renderMode == RenderMode.CLAY_SURFACE,
+                            onClick = { viewModel.setRenderMode(RenderMode.CLAY_SURFACE) },
                             modifier = Modifier
                                 .weight(1f)
-                                .testTag("render_mode_color")
+                                .testTag("render_mode_clay")
                         )
                         RenderModeChip(
                             label = stringResource(R.string.render_wireframe),
@@ -633,15 +674,22 @@ fun Viewer3DScreen(
                         )
                     }
 
-                    // Camera Mode & 3D Measurement Tool row
+                    // Row 2: Camera Mode & 3D Measurement Tool (Orbit / Walk / Measure) — never wraps!
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         FilterChip(
                             selected = state.cameraMode == CameraControlMode.ORBIT,
                             onClick = { viewModel.setCameraMode(CameraControlMode.ORBIT) },
-                            label = { Text(stringResource(R.string.mode_orbit)) },
+                            label = {
+                                Text(
+                                    text = stringResource(R.string.mode_orbit),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            },
                             leadingIcon = {
                                 Icon(
                                     Icons.Filled.ViewInAr,
@@ -661,7 +709,14 @@ fun Viewer3DScreen(
                         FilterChip(
                             selected = state.cameraMode == CameraControlMode.WALKTHROUGH,
                             onClick = { viewModel.setCameraMode(CameraControlMode.WALKTHROUGH) },
-                            label = { Text(stringResource(R.string.mode_walkthrough), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            label = {
+                                Text(
+                                    text = stringResource(R.string.mode_walkthrough),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            },
                             leadingIcon = {
                                 Icon(
                                     Icons.AutoMirrored.Filled.DirectionsWalk,
@@ -675,13 +730,20 @@ fun Viewer3DScreen(
                                 selectedLeadingIconColor = MaterialTheme.colorScheme.secondary
                             ),
                             modifier = Modifier
-                                .weight(1.15f)
+                                .weight(1f)
                                 .testTag("camera_mode_walkthrough")
                         )
                         FilterChip(
                             selected = state.isMeasureMode,
                             onClick = viewModel::toggleMeasureMode,
-                            label = { Text(stringResource(R.string.tool_measure)) },
+                            label = {
+                                Text(
+                                    text = stringResource(R.string.tool_measure),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            },
                             leadingIcon = {
                                 Icon(
                                     Icons.Filled.Straighten,
@@ -695,7 +757,7 @@ fun Viewer3DScreen(
                                 selectedLeadingIconColor = MaterialTheme.colorScheme.tertiary
                             ),
                             modifier = Modifier
-                                .weight(1f)
+                                .weight(1.1f)
                                 .testTag("measure_tool_toggle")
                         )
                     }
@@ -713,53 +775,227 @@ fun Viewer3DScreen(
             onDismiss = { showAiSheet = false }
         )
     }
+
+    if (showExportSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showExportSheet = false },
+            sheetState = sheetState,
+            containerColor = MaterialTheme.colorScheme.surface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "Export 3D Model for Blender",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "Open directly in Blender via File → Import → glTF 2.0 (.glb) or Wavefront (.obj) with smooth normals and vertex colors intact.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (state.isExporting) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text("Generating 3D file…", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+
+                ExportFormatRow(
+                    title = "Blender / glTF 2.0 (.glb)",
+                    subtitle = "Recommended — smooth PBR mesh + vertex colors",
+                    enabled = !state.isExporting,
+                    onShare = {
+                        viewModel.prepareExportFile(ExportFormat.GLB) { file ->
+                            showExportSheet = false
+                            shareExportedFile(context, file, ExportFormat.GLB.mimeType)
+                        }
+                    },
+                    onSave = {
+                        viewModel.prepareExportFile(ExportFormat.GLB) { file ->
+                            showExportSheet = false
+                            pendingSaveFile = file
+                            saveDocumentLauncher.launch("${safeFileStem(state.scan?.title)}.glb")
+                        }
+                    }
+                )
+
+                ExportFormatRow(
+                    title = "Wavefront Mesh (.obj)",
+                    subtitle = "Blender / Maya / CAD mesh with RGB vertices & normals",
+                    enabled = !state.isExporting,
+                    onShare = {
+                        viewModel.prepareExportFile(ExportFormat.OBJ) { file ->
+                            showExportSheet = false
+                            shareExportedFile(context, file, ExportFormat.OBJ.mimeType)
+                        }
+                    },
+                    onSave = {
+                        viewModel.prepareExportFile(ExportFormat.OBJ) { file ->
+                            showExportSheet = false
+                            pendingSaveFile = file
+                            saveDocumentLauncher.launch("${safeFileStem(state.scan?.title)}.obj")
+                        }
+                    }
+                )
+
+                ExportFormatRow(
+                    title = "Stanford Mesh (.ply)",
+                    subtitle = "MeshLab / CloudCompare full normal-colored mesh",
+                    enabled = !state.isExporting,
+                    onShare = {
+                        viewModel.prepareExportFile(ExportFormat.PLY) { file ->
+                            showExportSheet = false
+                            shareExportedFile(context, file, ExportFormat.PLY.mimeType)
+                        }
+                    },
+                    onSave = {
+                        viewModel.prepareExportFile(ExportFormat.PLY) { file ->
+                            showExportSheet = false
+                            pendingSaveFile = file
+                            saveDocumentLauncher.launch("${safeFileStem(state.scan?.title)}.ply")
+                        }
+                    }
+                )
+
+                Spacer(modifier = Modifier.height(6.dp))
+            }
+        }
+    }
 }
 
 @Composable
-private fun FilamentGlbViewport(
-    glbFile: File,
+private fun ExportFormatRow(
+    title: String,
+    subtitle: String,
+    enabled: Boolean,
+    onShare: () -> Unit,
+    onSave: () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(text = title, style = MaterialTheme.typography.titleSmall)
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onShare,
+                    enabled = enabled,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Share", style = MaterialTheme.typography.labelMedium)
+                }
+                OutlinedButton(
+                    onClick = onSave,
+                    enabled = enabled,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Save", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OpenGlStudioMeshViewport(
+    mesh: GpuMeshSnapshot,
+    rig: StudioCameraState,
+    cameraMode: CameraControlMode,
+    renderMode: RenderMode,
     modifier: Modifier = Modifier
 ) {
-    val engine = rememberEngine()
-    val modelLoader = rememberModelLoader(engine)
-    val cameraNode = rememberCameraNode(engine) {
-        position = Position(0f, 1.4f, 4.5f)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val renderer = remember { GpuMeshGlRenderer(isTranslucentArOverlay = false) }
+    var glViewRef by remember { mutableStateOf<GLSurfaceView?>(null) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> glViewRef?.onResume()
+                Lifecycle.Event.ON_PAUSE -> glViewRef?.onPause()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            glViewRef?.onPause()
+            glViewRef = null
+        }
     }
-    val childNodes = rememberNodes {
-        val instance = modelLoader.createModelInstance(glbFile)
-        add(
-            ModelNode(
-                modelInstance = instance,
-                scaleToUnits = 2.5f
-            )
-        )
+
+    LaunchedEffect(mesh.version) {
+        renderer.updateMesh(mesh)
     }
-    Scene(
-        modifier = modifier,
-        engine = engine,
-        modelLoader = modelLoader,
-        cameraNode = cameraNode,
-        childNodes = childNodes
+    LaunchedEffect(rig, cameraMode, renderMode) {
+        renderer.updateStudioState(rig = rig, camMode = cameraMode, mode = renderMode)
+    }
+
+    AndroidView(
+        modifier = modifier.testTag("gpu_3d_mesh_viewport"),
+        factory = { ctx ->
+            createGpuMeshSurfaceView(
+                context = ctx,
+                renderer = renderer,
+                translucentOverlay = false
+            ).also { view ->
+                glViewRef = view
+            }
+        },
+        update = {
+            renderer.updateMesh(mesh)
+            renderer.updateStudioState(rig = rig, camMode = cameraMode, mode = renderMode)
+        }
     )
 }
 
 @Composable
-private fun Studio3DPointCloudViewport(
-    model: ReconstructedModel,
-    renderMode: RenderMode,
+private fun StudioHudAnnotationOverlay(
+    mesh: GpuMeshSnapshot,
+    rig: StudioCameraState,
     cameraMode: CameraControlMode,
-    rig: CameraRigState,
     measurements: List<MeasurementPointPair>,
     semanticObjects: List<SemanticObject3D>,
     showSemanticOverlays: Boolean,
     focusedObjectId: String?,
     pendingMeasureStart: Vec3?,
-    isMeasureMode: Boolean,
     modifier: Modifier = Modifier
 ) {
     val textMeasurer = rememberTextMeasurer()
-    val gridColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
-    val wireColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
     val measureColor = MaterialTheme.colorScheme.tertiary
     val cyan = MaterialTheme.colorScheme.primary
     val emerald = MaterialTheme.colorScheme.secondary
@@ -768,133 +1004,23 @@ private fun Studio3DPointCloudViewport(
     Canvas(modifier = modifier) {
         val width = size.width
         val height = size.height
-        val focal = max(width, height) * 0.85f
-        val center = model.bounds.center
+        if (width <= 1f || height <= 1f) return@Canvas
 
-        fun project(wx: Float, wy: Float, wz: Float): Pair<Offset, Float>? {
-            return projectWorldToScreen(
-                wx = wx,
-                wy = wy,
-                wz = wz,
-                modelCenter = center,
-                rig = rig,
-                cameraMode = cameraMode,
-                width = width,
-                height = height,
-                focal = focal
-            )
-        }
+        val view = FloatArray(16)
+        val proj = FloatArray(16)
+        StudioCameraMatrices.buildViewAndProj(
+            boundsCenter = mesh.bounds.center,
+            rig = rig,
+            cameraMode = cameraMode,
+            viewportWidth = width.toInt(),
+            viewportHeight = height.toInt(),
+            outView = view,
+            outProj = proj
+        )
 
-        // 1. Metric Studio Ground Grid (Y = bounds.minY)
-        val floorY = model.bounds.minY
-        val gridHalf = 5
-        for (i in -gridHalf..gridHalf) {
-            val g = i.toFloat()
-            val p1 = project(center.x + g, floorY, center.z - gridHalf)
-            val p2 = project(center.x + g, floorY, center.z + gridHalf)
-            if (p1 != null && p2 != null) {
-                drawLine(gridColor, p1.first, p2.first, strokeWidth = if (i == 0) 2.2f else 1f)
-            }
-            val q1 = project(center.x - gridHalf, floorY, center.z + g)
-            val q2 = project(center.x + gridHalf, floorY, center.z + g)
-            if (q1 != null && q2 != null) {
-                drawLine(gridColor, q1.first, q2.first, strokeWidth = if (i == 0) 2.2f else 1f)
-            }
-        }
+        fun project(v: Vec3): Offset? = MeshRayPicker.projectWorldToScreen(v, view, proj, width, height)
 
-        // 2. Reconstructed 3D Geometry
-        val minY = model.bounds.minY
-        val spanY = (model.bounds.maxY - minY).coerceAtLeast(0.1f)
-        val points = model.points
-        val lightDir = Vec3(0.45f, 0.78f, 0.42f).normalized()
-
-        if (renderMode == RenderMode.SHADED_SURFACE && model.faces.isNotEmpty()) {
-            // Back-to-front depth-sorted Lambertian-shaded solid triangle surfaces
-            val faceStride = (model.faces.size / 6500).coerceAtLeast(1)
-            val projectedTris = ArrayList<ProjectedTriangle>((model.faces.size / faceStride) + 1)
-
-            for (i in model.faces.indices step faceStride) {
-                val f = model.faces[i]
-                if (f.i0 >= points.size || f.i1 >= points.size || f.i2 >= points.size) continue
-                val p0 = points[f.i0]
-                val p1 = points[f.i1]
-                val p2 = points[f.i2]
-
-                val s0 = project(p0.x, p0.y, p0.z) ?: continue
-                val s1 = project(p1.x, p1.y, p1.z) ?: continue
-                val s2 = project(p2.x, p2.y, p2.z) ?: continue
-
-                val avgDepth = (s0.second + s1.second + s2.second) / 3f
-                val e1 = Vec3(p1.x - p0.x, p1.y - p0.y, p1.z - p0.z)
-                val e2 = Vec3(p2.x - p0.x, p2.y - p0.y, p2.z - p0.z)
-                val normal = e1.cross(e2).normalized()
-                val diffuse = 0.44f + 0.56f * abs(normal.dot(lightDir))
-
-                val avgR = (((p0.r + p1.r + p2.r) / 3f) * diffuse).toInt().coerceIn(0, 255)
-                val avgG = (((p0.g + p1.g + p2.g) / 3f) * diffuse).toInt().coerceIn(0, 255)
-                val avgB = (((p0.b + p1.b + p2.b) / 3f) * diffuse).toInt().coerceIn(0, 255)
-
-                projectedTris.add(
-                    ProjectedTriangle(
-                        a = s0.first,
-                        b = s1.first,
-                        c = s2.first,
-                        depth = avgDepth,
-                        color = Color(avgR, avgG, avgB, 245)
-                    )
-                )
-            }
-
-            projectedTris.sortByDescending { it.depth }
-            val triPath = Path()
-            for (tri in projectedTris) {
-                triPath.reset()
-                triPath.moveTo(tri.a.x, tri.a.y)
-                triPath.lineTo(tri.b.x, tri.b.y)
-                triPath.lineTo(tri.c.x, tri.c.y)
-                triPath.close()
-                drawPath(path = triPath, color = tri.color, style = Fill)
-            }
-        } else {
-            if (renderMode == RenderMode.WIREFRAME && model.faces.isNotEmpty()) {
-                val faceStride = (model.faces.size / 4200).coerceAtLeast(1)
-                for (i in model.faces.indices step faceStride) {
-                    val f = model.faces[i]
-                    if (f.i0 >= points.size || f.i1 >= points.size || f.i2 >= points.size) continue
-                    val a = project(points[f.i0].x, points[f.i0].y, points[f.i0].z) ?: continue
-                    val b = project(points[f.i1].x, points[f.i1].y, points[f.i1].z) ?: continue
-                    val c = project(points[f.i2].x, points[f.i2].y, points[f.i2].z) ?: continue
-                    drawLine(wireColor, a.first, b.first, strokeWidth = 1.2f)
-                    drawLine(wireColor, b.first, c.first, strokeWidth = 1.2f)
-                    drawLine(wireColor, c.first, a.first, strokeWidth = 1.2f)
-                }
-            }
-
-            val pointStride = (points.size / 9500).coerceAtLeast(1)
-            for (i in points.indices step pointStride) {
-                val pt = points[i]
-                val projected = project(pt.x, pt.y, pt.z) ?: continue
-                val (screenPos, depth) = projected
-                if (screenPos.x < -12f || screenPos.x > width + 12f || screenPos.y < -12f || screenPos.y > height + 12f) {
-                    continue
-                }
-                val color = when (renderMode) {
-                    RenderMode.SHADED_SURFACE -> Color(pt.r, pt.g, pt.b, 245)
-                    RenderMode.COLOR_CLOUD -> Color(pt.r, pt.g, pt.b, 240)
-                    RenderMode.WIREFRAME -> wireColor.copy(alpha = 0.8f)
-                    RenderMode.HEIGHT_HEATMAP -> heightHeatmapColor(((pt.y - minY) / spanY).coerceIn(0f, 1f))
-                }
-                val baseSize = when (renderMode) {
-                    RenderMode.SHADED_SURFACE -> 6.4f
-                    RenderMode.WIREFRAME -> 2.4f
-                    else -> 4.2f
-                }
-                val radius = (baseSize * (3.8f / depth.coerceAtLeast(0.6f))).coerceIn(1.5f, 9.5f)
-                drawCircle(color = color, radius = radius, center = screenPos)
-            }
-        }
-
-        // 3. Opt-in Shaded 3D Semantic Bounding Volumes & Floating Labels
+        // 1. Opt-in 3D Semantic Bounding Boxes & Labels
         if (showSemanticOverlays && semanticObjects.isNotEmpty()) {
             for (obj in semanticObjects) {
                 val accent = when {
@@ -917,7 +1043,7 @@ private fun Studio3DPointCloudViewport(
                     Vec3(c.x + hx, c.y + hy, c.z - hz),
                     Vec3(c.x + hx, c.y + hy, c.z + hz),
                     Vec3(c.x - hx, c.y + hy, c.z + hz)
-                ).map { project(it.x, it.y, it.z)?.first }
+                ).map { project(it) }
 
                 val valid = corners.filterNotNull()
                 if (valid.size >= 4) {
@@ -926,9 +1052,8 @@ private fun Studio3DPointCloudViewport(
                     val minYBox = valid.minOf { it.y }
                     val maxYBox = valid.maxOf { it.y }
 
-                    // Subtle shaded surface tint over object volume
                     drawRoundRect(
-                        color = accent.copy(alpha = if (isFocused) 0.24f else 0.12f),
+                        color = accent.copy(alpha = if (isFocused) 0.22f else 0.10f),
                         topLeft = Offset(minX, minYBox),
                         size = Size((maxX - minX).coerceAtLeast(10f), (maxYBox - minYBox).coerceAtLeast(10f)),
                         cornerRadius = CornerRadius(6.dp.toPx())
@@ -939,14 +1064,13 @@ private fun Studio3DPointCloudViewport(
                         4 to 5, 5 to 6, 6 to 7, 7 to 4,
                         0 to 4, 1 to 5, 2 to 6, 3 to 7
                     )
-                    val sw = if (isFocused) 2.5.dp.toPx() else 1.4.dp.toPx()
+                    val sw = if (isFocused) 2.4.dp.toPx() else 1.4.dp.toPx()
                     for ((a, b) in edges) {
                         val pa = corners[a] ?: continue
                         val pb = corners[b] ?: continue
                         drawLine(accent.copy(alpha = if (isFocused) 0.95f else 0.72f), pa, pb, strokeWidth = sw)
                     }
 
-                    // Floating tag pill
                     val measured = textMeasurer.measure(
                         text = obj.label,
                         style = TextStyle(color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
@@ -976,40 +1100,87 @@ private fun Studio3DPointCloudViewport(
             }
         }
 
-        // 4. Saved 3D Measurement Pins & Laser Lines
+        // 2. 3D Measurement Spans & Pins
         for (m in measurements) {
-            val sProj = project(m.start.x, m.start.y, m.start.z)
-            val eProj = project(m.end.x, m.end.y, m.end.z)
-            if (sProj != null && eProj != null) {
+            val a = project(m.start)
+            val b = project(m.end)
+            if (a != null && b != null) {
                 drawLine(
                     color = measureColor,
-                    start = sProj.first,
-                    end = eProj.first,
-                    strokeWidth = 3.2.dp.toPx(),
+                    start = a,
+                    end = b,
+                    strokeWidth = 3.dp.toPx(),
                     cap = StrokeCap.Round
                 )
-                drawCircle(color = measureColor, radius = 7.dp.toPx(), center = sProj.first)
-                drawCircle(color = Color.White, radius = 3.dp.toPx(), center = sProj.first)
-                drawCircle(color = measureColor, radius = 7.dp.toPx(), center = eProj.first)
-                drawCircle(color = Color.White, radius = 3.dp.toPx(), center = eProj.first)
+                drawCircle(color = measureColor, radius = 6.dp.toPx(), center = a)
+                drawCircle(color = measureColor, radius = 6.dp.toPx(), center = b)
+
+                val mid = Offset((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f)
+                val label = String.format(Locale.US, "%.2f m", m.distanceMeters)
+                val measured = textMeasurer.measure(
+                    text = label,
+                    style = TextStyle(color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                )
+                val padH = 6.dp.toPx()
+                val padV = 3.dp.toPx()
+                val pw = measured.size.width + padH * 2
+                val ph = measured.size.height + padV * 2
+                drawRoundRect(
+                    color = Color(0xE6080F19),
+                    topLeft = Offset(mid.x - pw * 0.5f, mid.y - ph - 6.dp.toPx()),
+                    size = Size(pw, ph),
+                    cornerRadius = CornerRadius(8.dp.toPx())
+                )
+                drawRoundRect(
+                    color = measureColor,
+                    topLeft = Offset(mid.x - pw * 0.5f, mid.y - ph - 6.dp.toPx()),
+                    size = Size(pw, ph),
+                    cornerRadius = CornerRadius(8.dp.toPx()),
+                    style = Stroke(width = 1.2.dp.toPx())
+                )
+                drawText(measured, topLeft = Offset(mid.x - pw * 0.5f + padH, mid.y - ph - 6.dp.toPx() + padV))
             }
         }
 
-        // 5. Pending Pin A marker when in Measure Mode
-        if (isMeasureMode && pendingMeasureStart != null) {
-            val pProj = project(pendingMeasureStart.x, pendingMeasureStart.y, pendingMeasureStart.z)
-            if (pProj != null) {
-                drawCircle(
-                    color = measureColor.copy(alpha = 0.35f),
-                    radius = 16.dp.toPx(),
-                    center = pProj.first
-                )
-                drawCircle(
-                    color = measureColor,
-                    radius = 7.dp.toPx(),
-                    center = pProj.first
-                )
+        if (pendingMeasureStart != null) {
+            val p = project(pendingMeasureStart)
+            if (p != null) {
+                drawCircle(color = measureColor.copy(alpha = 0.28f), radius = 14.dp.toPx(), center = p)
+                drawCircle(color = measureColor, radius = 6.dp.toPx(), center = p)
             }
+        }
+    }
+}
+
+@Composable
+private fun RenderModeChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        onClick = onClick,
+        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(
+            1.dp,
+            if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+        ),
+        modifier = modifier.height(38.dp)
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.padding(horizontal = 6.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Clip
+            )
         }
     }
 }
@@ -1021,9 +1192,10 @@ private fun VirtualWalkthroughJoystick(
 ) {
     var knobOffset by remember { mutableStateOf(Offset.Zero) }
     val cyan = MaterialTheme.colorScheme.primary
-    val surfaceColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
+    val surfaceColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.78f)
+    val borderColor = MaterialTheme.colorScheme.outlineVariant
 
-    Box(
+    Canvas(
         modifier = modifier
             .size(116.dp)
             .pointerInput(Unit) {
@@ -1039,200 +1211,57 @@ private fun VirtualWalkthroughJoystick(
                     },
                     onDrag = { change, dragAmount ->
                         change.consume()
-                        val raw = knobOffset + dragAmount
-                        val dist = hypot(raw.x, raw.y)
-                        val clamped = if (dist > maxRadius && dist > 0f) {
-                            Offset(raw.x / dist * maxRadius, raw.y / dist * maxRadius)
-                        } else raw
-                        knobOffset = clamped
-                        onMove(clamped.x / maxRadius, clamped.y / maxRadius)
+                        val next = knobOffset + dragAmount
+                        val dist = hypot(next.x, next.y)
+                        knobOffset = if (dist > maxRadius && dist > 1e-4f) {
+                            Offset(next.x / dist * maxRadius, next.y / dist * maxRadius)
+                        } else {
+                            next
+                        }
+                        onMove(
+                            (knobOffset.x / maxRadius).coerceIn(-1f, 1f),
+                            (knobOffset.y / maxRadius).coerceIn(-1f, 1f)
+                        )
                     }
                 )
             }
     ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val c = Offset(size.width * 0.5f, size.height * 0.5f)
-            drawCircle(color = surfaceColor, radius = size.minDimension * 0.48f, center = c)
-            drawCircle(
-                color = cyan.copy(alpha = 0.5f),
-                radius = size.minDimension * 0.48f,
-                center = c,
-                style = Stroke(width = 2.dp.toPx())
-            )
-            drawCircle(
-                color = cyan,
-                radius = 18.dp.toPx(),
-                center = c + knobOffset
-            )
-        }
+        val center = Offset(size.width * 0.5f, size.height * 0.5f)
+        val outerR = size.minDimension * 0.48f
+        drawCircle(color = surfaceColor, radius = outerR, center = center)
+        drawCircle(color = borderColor, radius = outerR, center = center, style = Stroke(width = 2.dp.toPx()))
+        drawCircle(color = cyan.copy(alpha = 0.22f), radius = outerR * 0.44f, center = center + knobOffset)
+        drawCircle(color = cyan, radius = outerR * 0.25f, center = center + knobOffset)
     }
 }
 
-@Composable
-private fun RenderModeChip(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Surface(
-        modifier = modifier,
-        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(
-            1.dp,
-            if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
-        ),
-        onClick = onClick
-    ) {
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier.padding(vertical = 10.dp, horizontal = 4.dp)
-        ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
+private fun shareExportedFile(context: Context, file: File, mimeType: String) {
+    val uri = FileProvider.getUriForFile(
+        context,
+        "${context.packageName}.fileprovider",
+        file
+    )
+    val intent = Intent(Intent.ACTION_SEND).apply {
+        type = mimeType
+        putExtra(Intent.EXTRA_STREAM, uri)
+        putExtra(Intent.EXTRA_SUBJECT, "VoxelScan 3D Model: ${file.name}")
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
+    context.startActivity(Intent.createChooser(intent, "Share 3D Model"))
+}
+
+private fun safeFileStem(title: String?): String {
+    val clean = (title ?: "voxelscan_model")
+        .replace(Regex("[^a-zA-Z0-9_\\-]"), "_")
+        .trim('_')
+    return clean.ifBlank { "voxelscan_model" }.take(40)
 }
 
 private fun isArCoreAvailable(context: Context): Boolean {
     return try {
-        ArCoreApk.getInstance().checkAvailability(context) == ArCoreApk.Availability.SUPPORTED_INSTALLED
+        val availability = ArCoreApk.getInstance().checkAvailability(context)
+        availability.isSupported && availability != ArCoreApk.Availability.UNSUPPORTED_DEVICE_NOT_CAPABLE
     } catch (_: Throwable) {
         false
-    }
-}
-
-private fun projectWorldToScreen(
-    wx: Float,
-    wy: Float,
-    wz: Float,
-    modelCenter: Vec3,
-    rig: CameraRigState,
-    cameraMode: CameraControlMode,
-    width: Float,
-    height: Float,
-    focal: Float
-): Pair<Offset, Float>? {
-    val camX: Float
-    val camY: Float
-    val camZ: Float
-
-    if (cameraMode == CameraControlMode.ORBIT) {
-        val rx = wx - (modelCenter.x + rig.panX)
-        val ry = wy - (modelCenter.y + rig.panY)
-        val rz = wz - (modelCenter.z + rig.panZ)
-
-        val cosY = cos(rig.orbitYaw)
-        val sinY = sin(rig.orbitYaw)
-        val x1 = rx * cosY - rz * sinY
-        val z1 = rx * sinY + rz * cosY
-
-        val cosP = cos(rig.orbitPitch)
-        val sinP = sin(rig.orbitPitch)
-        val y2 = ry * cosP - z1 * sinP
-        val z2 = ry * sinP + z1 * cosP
-
-        camX = x1
-        camY = y2
-        camZ = z2 + rig.orbitDistance
-    } else {
-        val dx = wx - (modelCenter.x + rig.fpEyeX)
-        val dy = wy - rig.fpEyeY
-        val dz = wz - (modelCenter.z + rig.fpEyeZ)
-
-        val cosY = cos(-rig.fpYaw)
-        val sinY = sin(-rig.fpYaw)
-        val x1 = dx * cosY - dz * sinY
-        val z1 = dx * sinY + dz * cosY
-
-        val cosP = cos(-rig.fpPitch)
-        val sinP = sin(-rig.fpPitch)
-        val y2 = dy * cosP - z1 * sinP
-        val z2 = dy * sinP + z1 * cosP
-
-        camX = x1
-        camY = y2
-        camZ = -z2
-    }
-
-    if (camZ <= 0.18f) return null
-    val sx = width * 0.5f + (camX * focal) / camZ
-    val sy = height * 0.5f - (camY * focal) / camZ
-    return Offset(sx, sy) to camZ
-}
-
-private fun pickNearestWorldPoint(
-    tap: Offset,
-    width: Float,
-    height: Float,
-    model: ReconstructedModel,
-    rig: CameraRigState,
-    cameraMode: CameraControlMode
-): Vec3? {
-    val focal = max(width, height) * 0.85f
-    val center = model.bounds.center
-    var bestPoint: Vec3? = null
-    var bestScore = Float.POSITIVE_INFINITY
-    val maxTapRadiusPx = 72f
-
-    for (pt in model.points) {
-        val proj = projectWorldToScreen(
-            wx = pt.x,
-            wy = pt.y,
-            wz = pt.z,
-            modelCenter = center,
-            rig = rig,
-            cameraMode = cameraMode,
-            width = width,
-            height = height,
-            focal = focal
-        ) ?: continue
-        val distPx = hypot(proj.first.x - tap.x, proj.first.y - tap.y)
-        if (distPx <= maxTapRadiusPx) {
-            val score = distPx + proj.second * 1.5f
-            if (score < bestScore) {
-                bestScore = score
-                bestPoint = pt.toVec3()
-            }
-        }
-    }
-    return bestPoint
-}
-
-private fun heightHeatmapColor(t: Float): Color {
-    return when {
-        t < 0.33f -> {
-            val k = t / 0.33f
-            Color(
-                red = 0f,
-                green = 0.55f + 0.35f * k,
-                blue = 1.0f - 0.15f * k,
-                alpha = 0.96f
-            )
-        }
-        t < 0.66f -> {
-            val k = (t - 0.33f) / 0.33f
-            Color(
-                red = 0.13f + 0.78f * k,
-                green = 0.90f - 0.12f * k,
-                blue = 0.85f - 0.70f * k,
-                alpha = 0.96f
-            )
-        }
-        else -> {
-            val k = (t - 0.66f) / 0.34f
-            Color(
-                red = 0.91f + 0.09f * k,
-                green = 0.78f - 0.48f * k,
-                blue = 0.15f + 0.25f * k,
-                alpha = 0.96f
-            )
-        }
     }
 }

@@ -72,11 +72,141 @@ data class BoundingBox3D(
     }
 }
 
+data class GpuMeshSnapshot(
+    val positions: FloatArray,
+    val normals: FloatArray,
+    val colors: FloatArray,
+    val indices: IntArray,
+    val vertexCount: Int,
+    val triangleCount: Int,
+    val bounds: BoundingBox3D,
+    val version: Long
+) {
+    val isEmpty: Boolean get() = vertexCount == 0 || triangleCount == 0
+
+    companion object {
+        val EMPTY = GpuMeshSnapshot(
+            positions = FloatArray(0),
+            normals = FloatArray(0),
+            colors = FloatArray(0),
+            indices = IntArray(0),
+            vertexCount = 0,
+            triangleCount = 0,
+            bounds = BoundingBox3D.EMPTY,
+            version = 0L
+        )
+    }
+}
+
 data class ReconstructedModel(
     val points: List<Point3D>,
     val faces: List<TriangleFace>,
-    val bounds: BoundingBox3D
-)
+    val bounds: BoundingBox3D,
+    val normals: List<Vec3> = emptyList()
+) {
+    /**
+     * Converts this model into packed GPU arrays with area-weighted smooth vertex normals
+     * so both newly built TSDF meshes and legacy .ply files render with smooth Z-buffered lighting.
+     */
+    fun toGpuMeshSnapshot(version: Long = 1L): GpuMeshSnapshot {
+        val vCount = points.size
+        if (vCount == 0) return GpuMeshSnapshot.EMPTY
+        val positions = FloatArray(vCount * 3)
+        val colors = FloatArray(vCount * 3)
+        val normAccum = FloatArray(vCount * 3)
+
+        for (i in 0 until vCount) {
+            val p = points[i]
+            val off = i * 3
+            positions[off] = p.x
+            positions[off + 1] = p.y
+            positions[off + 2] = p.z
+            colors[off] = p.r / 255f
+            colors[off + 1] = p.g / 255f
+            colors[off + 2] = p.b / 255f
+        }
+
+        val validFaces = ArrayList<TriangleFace>(faces.size)
+        for (f in faces) {
+            if (f.i0 in 0 until vCount && f.i1 in 0 until vCount && f.i2 in 0 until vCount &&
+                f.i0 != f.i1 && f.i1 != f.i2 && f.i0 != f.i2
+            ) {
+                validFaces.add(f)
+            }
+        }
+
+        val indices = IntArray(validFaces.size * 3)
+        val hasPrecomputedNormals = normals.size == vCount
+        if (hasPrecomputedNormals) {
+            for (i in 0 until vCount) {
+                val n = normals[i]
+                val off = i * 3
+                normAccum[off] = n.x
+                normAccum[off + 1] = n.y
+                normAccum[off + 2] = n.z
+            }
+            for (fi in validFaces.indices) {
+                val f = validFaces[fi]
+                val base = fi * 3
+                indices[base] = f.i0
+                indices[base + 1] = f.i1
+                indices[base + 2] = f.i2
+            }
+        } else {
+            for (fi in validFaces.indices) {
+                val f = validFaces[fi]
+                val base = fi * 3
+                indices[base] = f.i0
+                indices[base + 1] = f.i1
+                indices[base + 2] = f.i2
+
+                val o0 = f.i0 * 3
+                val o1 = f.i1 * 3
+                val o2 = f.i2 * 3
+                val ax = positions[o1] - positions[o0]
+                val ay = positions[o1 + 1] - positions[o0 + 1]
+                val az = positions[o1 + 2] - positions[o0 + 2]
+                val bx = positions[o2] - positions[o0]
+                val by = positions[o2 + 1] - positions[o0 + 1]
+                val bz = positions[o2 + 2] - positions[o0 + 2]
+                // Area-weighted face normal (cross product without normalizing first)
+                val nx = ay * bz - az * by
+                val ny = az * bx - ax * bz
+                val nz = ax * by - ay * bx
+                normAccum[o0] += nx; normAccum[o0 + 1] += ny; normAccum[o0 + 2] += nz
+                normAccum[o1] += nx; normAccum[o1 + 1] += ny; normAccum[o1 + 2] += nz
+                normAccum[o2] += nx; normAccum[o2 + 1] += ny; normAccum[o2 + 2] += nz
+            }
+            for (i in 0 until vCount) {
+                val off = i * 3
+                val nx = normAccum[off]
+                val ny = normAccum[off + 1]
+                val nz = normAccum[off + 2]
+                val len = sqrt(nx * nx + ny * ny + nz * nz)
+                if (len > 1e-6f) {
+                    normAccum[off] = nx / len
+                    normAccum[off + 1] = ny / len
+                    normAccum[off + 2] = nz / len
+                } else {
+                    normAccum[off] = 0f
+                    normAccum[off + 1] = 1f
+                    normAccum[off + 2] = 0f
+                }
+            }
+        }
+
+        return GpuMeshSnapshot(
+            positions = positions,
+            normals = normAccum,
+            colors = colors,
+            indices = indices,
+            vertexCount = vCount,
+            triangleCount = validFaces.size,
+            bounds = bounds,
+            version = version
+        )
+    }
+}
 
 @JsonClass(generateAdapter = true)
 data class CameraPoseRecord(
@@ -121,9 +251,21 @@ enum class CaptureMode {
     }
 }
 
+enum class DepthSourceMode {
+    ARCORE_DEPTH,
+    MONOCULAR_SGM,
+    SIMULATION
+}
+
+enum class LiveMeshOverlayMode {
+    SHADED,
+    WIREFRAME,
+    OFF
+}
+
 enum class RenderMode {
     SHADED_SURFACE,
-    COLOR_CLOUD,
+    CLAY_SURFACE,
     WIREFRAME,
     HEIGHT_HEATMAP
 }

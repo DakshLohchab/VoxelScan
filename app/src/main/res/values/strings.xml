@@ -4,7 +4,7 @@
     <string name="auth_subtitle">Scan physical rooms with ARCore depth fusion, reconstruct solid shaded 3D surfaces, locate objects and exits in live AR, and run spatial AI analysis.</string>
     <string name="sign_in_google">Sign in with Google</string>
     <string name="signing_in">Authenticating…</string>
-    <string name="library_title">Spatial Library</string>
+    <string name="library_title">VoxelScan</string>
     <string name="new_scan_cta">New 3D Scan</string>
     <string name="live_ar_cta">Live AR</string>
     <string name="view_in_ar_cta">View in AR</string>
@@ -23,16 +23,17 @@
     <string name="tracking_low_light">Low light — add illumination</string>
     <string name="tracking_initializing">Initializing 6DoF tracking…</string>
     <string name="tracking_simulation_fallback">Depth Simulation Mode (No ARCore Depth)</string>
-    <string name="render_shaded">Shaded Mesh</string>
-    <string name="render_color">Color Cloud</string>
-    <string name="render_wireframe">Wireframe</string>
-    <string name="render_heatmap">Height Map</string>
+    <string name="render_shaded">Shaded</string>
+    <string name="render_clay">Clay</string>
+    <string name="render_wireframe">Wire</string>
+    <string name="render_heatmap">Height</string>
     <string name="mode_orbit">Orbit</string>
-    <string name="mode_walkthrough">Walkthrough</string>
+    <string name="mode_walkthrough">Walk</string>
     <string name="tool_measure">Measure</string>
+    <string name="export_mesh_cta">Export 3D</string>
     <string name="ai_inspector_title">AI Spatial Inspector</string>
     <string name="ai_inspector_subtitle">Powered by High-Thinking Spatial Reasoning</string>
-    <string name="cloud_export_label">Export PLY</string>
+    <string name="cloud_export_label">Export 3D</string>
     <string name="cloud_upload_label">3DGS Upload</string>
     <string name="sign_out">Sign Out</string>
 </resources>

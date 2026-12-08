@@ -7,8 +7,10 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.ScanRepository
 import com.example.data.local.ScanEntity
 import com.example.spatial.CaptureMode
+import com.example.spatial.DepthSourceMode
 import com.example.spatial.DetectedPlane3D
-import com.example.spatial.Point3D
+import com.example.spatial.GpuMeshSnapshot
+import com.example.spatial.LiveMeshOverlayMode
 import com.example.spatial.SemanticObject3D
 import com.example.spatial.TrackingHealth
 import com.example.spatial.Vec3
@@ -50,14 +52,17 @@ enum class CapturePhase {
 data class ScannerUiState(
     val capturePhase: CapturePhase = CapturePhase.IDLE,
     val captureMode: CaptureMode = CaptureMode.ARCORE_DEPTH,
+    val depthSourceMode: DepthSourceMode = DepthSourceMode.ARCORE_DEPTH,
     val trackingHealth: TrackingHealth = TrackingHealth.INITIALIZING,
     val pointCount: Int = 0,
     val triangleCount: Int = 0,
+    val keyframeCount: Int = 0,
     val poseCount: Int = 0,
     val elapsedSeconds: Int = 0,
-    val voxelSizeCm: Int = 2,
+    val voxelSizeCm: Int = 4,
     val sweepAngleRad: Float = 0f,
-    val overlayPoints: List<Point3D> = emptyList(),
+    val liveMesh: GpuMeshSnapshot = GpuMeshSnapshot.EMPTY,
+    val liveMeshOverlayMode: LiveMeshOverlayMode = LiveMeshOverlayMode.SHADED,
     val detectedPlanes: List<DetectedPlane3D> = emptyList(),
     val cameraViewMatrix: FloatArray? = null,
     val cameraProjMatrix: FloatArray? = null,
@@ -78,11 +83,16 @@ class SpatialScannerViewModel(
     private val hybridVisionPipeline: HybridVisionPipeline = HybridVisionPipeline()
 ) : ViewModel() {
 
-    private val accumulator = VoxelPointCloudAccumulator(voxelSizeMeters = 0.02f)
+    // Balanced 4 cm TSDF + Incremental Marching Cubes engine (confirmed by user)
+    private val accumulator = VoxelPointCloudAccumulator(
+        voxelSizeMeters = 0.04f,
+        truncationMeters = 0.12f
+    )
 
     private val _uiState = MutableStateFlow(
         ScannerUiState(
             captureMode = if (arCoreSupported) CaptureMode.ARCORE_DEPTH else CaptureMode.SIMULATION_FALLBACK,
+            depthSourceMode = if (arCoreSupported) DepthSourceMode.ARCORE_DEPTH else DepthSourceMode.SIMULATION,
             trackingHealth = if (arCoreSupported) TrackingHealth.INITIALIZING else TrackingHealth.SIMULATION_FALLBACK
         )
     )
@@ -91,6 +101,7 @@ class SpatialScannerViewModel(
     private var lastFrameIngestMs = 0L
     private var lastPlaneSyncMs = 0L
     private var lastMlKitMs = 0L
+    private val ingestBusy = AtomicBoolean(false)
     private val mlKitBusy = AtomicBoolean(false)
 
     @Volatile
@@ -114,7 +125,9 @@ class SpatialScannerViewModel(
         _uiState.update {
             it.copy(
                 capturePhase = CapturePhase.SCANNING,
-                errorMessage = null
+                liveMesh = accumulator.snapshotLiveMesh(),
+                errorMessage = null,
+                statusNotice = "4 cm TSDF Marching Cubes active — pan smoothly across surfaces"
             )
         }
         startTimerLoop()
@@ -140,11 +153,23 @@ class SpatialScannerViewModel(
         }
     }
 
+    fun cycleLiveMeshOverlayMode() {
+        _uiState.update { cur ->
+            val next = when (cur.liveMeshOverlayMode) {
+                LiveMeshOverlayMode.SHADED -> LiveMeshOverlayMode.WIREFRAME
+                LiveMeshOverlayMode.WIREFRAME -> LiveMeshOverlayMode.OFF
+                LiveMeshOverlayMode.OFF -> LiveMeshOverlayMode.SHADED
+            }
+            cur.copy(liveMeshOverlayMode = next)
+        }
+    }
+
     fun switchToSimulationFallback() {
         if (_uiState.value.captureMode == CaptureMode.SIMULATION_FALLBACK) return
         _uiState.update {
             it.copy(
                 captureMode = CaptureMode.SIMULATION_FALLBACK,
+                depthSourceMode = DepthSourceMode.SIMULATION,
                 trackingHealth = TrackingHealth.SIMULATION_FALLBACK
             )
         }
@@ -162,7 +187,7 @@ class SpatialScannerViewModel(
                 it.copy(
                     detectObjectsEnabled = false,
                     isRunningDeepVision = false,
-                    statusNotice = "Object detection OFF — capturing pure 3D surfaces"
+                    statusNotice = "Object detection OFF — capturing pure 3D TSDF mesh"
                 )
             }
         } else {
@@ -211,11 +236,13 @@ class SpatialScannerViewModel(
     }
 
     /**
-     * Ingests live ARCore Session + Frame:
-     * 1. Real camera view/projection matrices for pixel-locked AR surface overlays.
-     * 2. ARCore Plane polygons (Floors, Tabletops, Walls) triangulated directly into solid surfaces.
-     * 3. Dense stride-2 16-bit depth triangulation with feature point cloud fallback.
-     * 4. Strictly opt-in ML Kit + free-tier Gemini Vision object detection when enabled.
+     * Mobile3DRecon Real-Time Front-End -> Back-End Bridge:
+     * 1. Extracts live 6DoF ARCore view & projection matrices every frame so the translucent
+     *    OpenGL ES 3.0 mesh overlay locks tightly onto physical furniture and walls.
+     * 2. Periodically reinforces ARCore horizontal/vertical planes into the TSDF volume.
+     * 3. Dispatches keyframes (~4–5 Hz) to the background thread for Hybrid Depth
+     *    (ARCore 16-bit Depth + Mobile3DRecon Multi-View SGM fallback + Edge-Guided Refinement)
+     *    -> Scalable Hash TSDF + Dynamic Object Removal -> Incremental Marching Cubes!
      */
     fun onArCoreFrame(
         session: Session,
@@ -251,8 +278,8 @@ class SpatialScannerViewModel(
         val nowMs = System.currentTimeMillis()
         val isScanning = _uiState.value.capturePhase == CapturePhase.SCANNING
 
-        // Always update tracked ARCore Planes at ~4 Hz so surfaces look solid immediately
-        val updatedPlanes = if (camera.trackingState == TrackingState.TRACKING && nowMs - lastPlaneSyncMs >= 240L) {
+        // Reinforce ARCore planes at ~2.5 Hz so flat floors, tabletops, and white walls are hole-free
+        val updatedPlanes = if (camera.trackingState == TrackingState.TRACKING && nowMs - lastPlaneSyncMs >= 400L) {
             lastPlaneSyncMs = nowMs
             try {
                 val trackedPlanes = session.getAllTrackables(Plane::class.java)
@@ -274,14 +301,16 @@ class SpatialScannerViewModel(
                 cameraViewMatrix = viewMatrix,
                 cameraProjMatrix = projMatrix,
                 cameraPos = camPos,
+                liveMesh = accumulator.snapshotLiveMesh(),
                 pointCount = accumulator.pointCount(),
-                triangleCount = accumulator.triangleCount()
+                triangleCount = accumulator.triangleCount(),
+                keyframeCount = accumulator.keyframeCount()
             )
         }
 
         if (camera.trackingState != TrackingState.TRACKING) return
 
-        // Opt-in computer vision (OFF by default)
+        // Opt-in computer vision (strictly OFF by default)
         if (_uiState.value.detectObjectsEnabled) {
             handleOptInVision(
                 frame = frame,
@@ -297,73 +326,67 @@ class SpatialScannerViewModel(
         }
 
         if (!isScanning) return
-        if (nowMs - lastFrameIngestMs < 140L) return
+        // Target Mobile3DRecon back-end cadence (~4–5 keyframes/sec) without blocking AR render loop
+        if (nowMs - lastFrameIngestMs < 200L) return
+        if (!ingestBusy.compareAndSet(false, true)) return
         lastFrameIngestMs = nowMs
 
-        var depthImage: android.media.Image? = null
-        var cameraImage: android.media.Image? = null
-        try {
-            depthImage = try {
-                frame.acquireDepthImage16Bits()
+        val depthImg = try {
+            frame.acquireDepthImage16Bits()
+        } catch (_: Throwable) {
+            try {
+                frame.acquireRawDepthImage16Bits()
             } catch (_: Throwable) {
-                try {
-                    frame.acquireRawDepthImage16Bits()
-                } catch (_: Throwable) {
-                    null
-                }
+                null
             }
+        }
+        val camImg = try {
+            frame.acquireCameraImage()
+        } catch (_: Throwable) {
+            null
+        }
 
-            if (depthImage != null) {
-                cameraImage = try {
-                    frame.acquireCameraImage()
-                } catch (_: Throwable) {
-                    null
-                }
+        if (depthImg == null && camImg == null) {
+            ingestBusy.set(false)
+            return
+        }
 
-                val meanLuma = accumulator.ingestArCoreDepthFrame(
-                    depthImage = depthImage,
-                    cameraImage = cameraImage,
-                    cameraPose = camera.pose,
-                    intrinsics = camera.imageIntrinsics,
-                    timestampNs = frame.timestamp,
-                    stride = 2
+        val framePose = camera.pose
+        val intrinsics = camera.imageIntrinsics
+        val frameTimestamp = frame.timestamp
+
+        viewModelScope.launch(Dispatchers.Default) {
+            try {
+                val res = accumulator.ingestArCoreHybridFrame(
+                    depthImage = depthImg,
+                    cameraImage = camImg,
+                    cameraPose = framePose,
+                    intrinsics = intrinsics,
+                    timestampNs = frameTimestamp
                 )
-
-                val updatedHealth = if (meanLuma != null && meanLuma < 32f) {
+                val updatedHealth = if (res.meanLuma != null && res.meanLuma < 30f) {
                     TrackingHealth.LOW_LIGHT
                 } else {
                     health
                 }
-
                 _uiState.update {
                     it.copy(
                         trackingHealth = updatedHealth,
+                        depthSourceMode = res.depthSource,
                         pointCount = accumulator.pointCount(),
                         triangleCount = accumulator.triangleCount(),
+                        keyframeCount = accumulator.keyframeCount(),
                         poseCount = accumulator.poseCount(),
-                        overlayPoints = accumulator.snapshotOverlayPoints(520)
+                        liveMesh = accumulator.snapshotLiveMesh()
                     )
                 }
-            } else {
-                // Depth warming up or unsupported on phone -> still fuse live ARCore feature points
-                try {
-                    frame.acquirePointCloud().use { pc ->
-                        accumulator.ingestArCoreFeaturePointCloud(pc)
-                    }
-                    _uiState.update {
-                        it.copy(
-                            pointCount = accumulator.pointCount(),
-                            triangleCount = accumulator.triangleCount(),
-                            poseCount = accumulator.poseCount(),
-                            overlayPoints = accumulator.snapshotOverlayPoints(520)
-                        )
-                    }
-                } catch (_: Throwable) {
-                }
+            } catch (e: Throwable) {
+                Log.w(SCANNER_TAG, "Hybrid TSDF frame ingest skipped", e)
+            } finally {
+                try { depthImg?.close() } catch (_: Throwable) {}
+                try { camImg?.close() } catch (_: Throwable) {}
+                ingestBusy.set(false)
             }
-        } finally {
-            depthImage?.close()
-            cameraImage?.close()
         }
     }
 
@@ -433,7 +456,7 @@ class SpatialScannerViewModel(
             return
         }
 
-        if (nowMs - lastMlKitMs >= 1000L && mlKitBusy.compareAndSet(false, true)) {
+        if (nowMs - lastMlKitMs >= 1100L && mlKitBusy.compareAndSet(false, true)) {
             lastMlKitMs = nowMs
             val bmp = acquireBitmap(frame, maxDim = 440)
             if (bmp == null) {
@@ -495,7 +518,7 @@ class SpatialScannerViewModel(
 
         viewModelScope.launch {
             try {
-                if (accumulator.pointCount() < 120 && _uiState.value.captureMode == CaptureMode.SIMULATION_FALLBACK) {
+                if (accumulator.triangleCount() < 120 && _uiState.value.captureMode == CaptureMode.SIMULATION_FALLBACK) {
                     withContext(Dispatchers.Default) {
                         for (s in 0 until 24) {
                             accumulator.ingestSimulatedRoomSweep(simStepIndex++, roomVariant)
@@ -525,7 +548,7 @@ class SpatialScannerViewModel(
                     depthMeters = buildResult.bounds.depth,
                     heightMeters = buildResult.bounds.height,
                     plyFilePath = buildResult.plyFile.absolutePath,
-                    glbFilePath = null,
+                    glbFilePath = buildResult.glbFile?.absolutePath,
                     posesJsonPath = buildResult.posesFile.absolutePath,
                     thumbnailPath = buildResult.thumbnailFile.absolutePath,
                     captureMode = _uiState.value.captureMode.name,
@@ -535,7 +558,6 @@ class SpatialScannerViewModel(
 
                 scanRepository.saveNewScan(entity)
 
-                // Persist any opt-in detected semantic objects alongside the scan
                 val taggedObjects = _uiState.value.detectedObjects
                 if (_uiState.value.detectObjectsEnabled && taggedObjects.isNotEmpty()) {
                     scanRepository.saveSemanticObjects(scanId, taggedObjects)
@@ -553,7 +575,7 @@ class SpatialScannerViewModel(
                 _uiState.update {
                     it.copy(
                         capturePhase = CapturePhase.ERROR,
-                        errorMessage = e.localizedMessage ?: "Failed to build 3D PLY mesh."
+                        errorMessage = e.localizedMessage ?: "Failed to build watertight 3D mesh."
                     )
                 }
             }
@@ -577,18 +599,20 @@ class SpatialScannerViewModel(
                 withContext(Dispatchers.Default) {
                     accumulator.ingestSimulatedRoomSweep(simStepIndex++, roomVariant)
                 }
-                val angleRad = ((simStepIndex * 6.5f) % 360f) * (PI.toFloat() / 180f)
+                val angleRad = ((simStepIndex * 8.0f) % 360f) * (PI.toFloat() / 180f)
                 _uiState.update {
                     it.copy(
                         trackingHealth = TrackingHealth.SIMULATION_FALLBACK,
+                        depthSourceMode = DepthSourceMode.SIMULATION,
                         pointCount = accumulator.pointCount(),
                         triangleCount = accumulator.triangleCount(),
+                        keyframeCount = simStepIndex,
                         poseCount = accumulator.poseCount(),
                         sweepAngleRad = angleRad,
-                        overlayPoints = accumulator.snapshotOverlayPoints(520)
+                        liveMesh = accumulator.snapshotLiveMesh()
                     )
                 }
-                delay(120L)
+                delay(160L)
             }
         }
     }

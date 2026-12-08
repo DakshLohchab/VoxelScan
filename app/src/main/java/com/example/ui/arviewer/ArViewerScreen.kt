@@ -582,8 +582,8 @@ fun ArViewerScreen(
 }
 
 /**
- * Spawns a real 6DoF Filament AnchorNode + shaded 3D volume directly inside ARSceneView
- * where the user tapped on a tracked ARCore Plane.
+ * Spawns a real 6DoF Filament AnchorNode directly inside ARSceneView where the user tapped on
+ * a tracked ARCore Plane, loading the actual reconstructed `.glb` 3D mesh when present on disk.
  */
 private fun place3DAnchorInArSceneView(
     arView: ARSceneView,
@@ -607,24 +607,42 @@ private fun place3DAnchorInArSceneView(
         val anchor = planeHit.createAnchor()
         val anchorNode = AnchorNode(engine = arView.engine, anchor = anchor)
 
-        // Scale loaded scan dimensions down to tabletop miniature (1:10) or default 24cm spatial prism
-        val boxW = scan?.widthMeters?.let { (it * 0.12f).coerceIn(0.18f, 0.55f) } ?: 0.24f
-        val boxH = scan?.heightMeters?.let { (it * 0.12f).coerceIn(0.14f, 0.42f) } ?: 0.22f
-        val boxD = scan?.depthMeters?.let { (it * 0.12f).coerceIn(0.18f, 0.55f) } ?: 0.24f
+        val glbFile = scan?.glbFilePath?.let { java.io.File(it) }?.takeIf { it.exists() && it.length() > 64L }
+        var placedGlb = false
+        if (glbFile != null) {
+            try {
+                val modelInstance = arView.modelLoader.createModelInstance(glbFile)
+                val modelNode = io.github.sceneview.node.ModelNode(
+                    modelInstance = modelInstance,
+                    scaleToUnits = 0.55f
+                )
+                anchorNode.addChildNode(modelNode)
+                placedGlb = true
+            } catch (_: Throwable) {
+                placedGlb = false
+            }
+        }
 
-        val cubeMaterial = arView.materialLoader.createColorInstance(
-            color = Color(0xCC00E5FF),
-            metallic = 0.2f,
-            roughness = 0.35f,
-            reflectance = 0.5f
-        )
-        val cubeNode = CubeNode(
-            engine = arView.engine,
-            size = io.github.sceneview.math.Size(boxW, boxH, boxD),
-            center = Position(0f, boxH * 0.5f, 0f),
-            materialInstance = cubeMaterial
-        )
-        anchorNode.addChildNode(cubeNode)
+        if (!placedGlb) {
+            val boxW = scan?.widthMeters?.let { (it * 0.12f).coerceIn(0.18f, 0.55f) } ?: 0.24f
+            val boxH = scan?.heightMeters?.let { (it * 0.12f).coerceIn(0.14f, 0.42f) } ?: 0.22f
+            val boxD = scan?.depthMeters?.let { (it * 0.12f).coerceIn(0.18f, 0.55f) } ?: 0.24f
+
+            val cubeMaterial = arView.materialLoader.createColorInstance(
+                color = Color(0xCC00E5FF),
+                metallic = 0.2f,
+                roughness = 0.35f,
+                reflectance = 0.5f
+            )
+            val cubeNode = CubeNode(
+                engine = arView.engine,
+                size = io.github.sceneview.math.Size(boxW, boxH, boxD),
+                center = Position(0f, boxH * 0.5f, 0f),
+                materialInstance = cubeMaterial
+            )
+            anchorNode.addChildNode(cubeNode)
+        }
+
         arView.addChildNode(anchorNode)
         activeNodes.add(anchorNode)
         scan?.title ?: "3D Spatial Anchor #${activeNodes.size}"

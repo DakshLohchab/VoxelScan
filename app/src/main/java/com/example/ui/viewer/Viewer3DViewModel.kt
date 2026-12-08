@@ -8,7 +8,9 @@ import com.example.ai.SpatialAiInspectorRepository
 import com.example.data.ScanRepository
 import com.example.data.local.ScanEntity
 import com.example.spatial.CameraControlMode
+import com.example.spatial.GpuMeshSnapshot
 import com.example.spatial.MeasurementPointPair
+import com.example.spatial.MeshExporters
 import com.example.spatial.PlyParser
 import com.example.spatial.ReconstructedModel
 import com.example.spatial.RenderMode
@@ -29,6 +31,12 @@ import java.io.File
 
 private const val TAG = "Viewer3DViewModel"
 
+enum class ExportFormat(val extension: String, val mimeType: String, val displayName: String) {
+    GLB("glb", "model/gltf-binary", "Blender / glTF 2.0 (.glb)"),
+    OBJ("obj", "text/plain", "Wavefront Mesh (.obj)"),
+    PLY("ply", "application/octet-stream", "Stanford Mesh (.ply)")
+}
+
 sealed interface AiInspectorState {
     data object Idle : AiInspectorState
     data object Loading : AiInspectorState
@@ -41,15 +49,16 @@ data class Viewer3DUiState(
     val isLoadingModel: Boolean = true,
     val scan: ScanEntity? = null,
     val model: ReconstructedModel? = null,
+    val gpuMesh: GpuMeshSnapshot = GpuMeshSnapshot.EMPTY,
     val renderMode: RenderMode = RenderMode.SHADED_SURFACE,
     val cameraMode: CameraControlMode = CameraControlMode.ORBIT,
     val isMeasureMode: Boolean = false,
     val pendingMeasureStart: Vec3? = null,
     val measurements: List<MeasurementPointPair> = emptyList(),
     val semanticObjects: List<SemanticObject3D> = emptyList(),
-    // Strictly opt-in display unless user saved semantic objects or toggles labels ON
     val showSemanticOverlays: Boolean = false,
     val focusedObjectId: String? = null,
+    val isExporting: Boolean = false,
     val aiState: AiInspectorState = AiInspectorState.Idle,
     val statusBanner: String? = null,
     val errorMessage: String? = null
@@ -107,13 +116,16 @@ class Viewer3DViewModel(
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingModel = true, errorMessage = null) }
             try {
-                val parsed = withContext(Dispatchers.Default) {
-                    PlyParser.parseFile(File(plyPath))
+                val (parsed, gpuMesh) = withContext(Dispatchers.Default) {
+                    val model = PlyParser.parseFile(File(plyPath))
+                    val snapshot = model.toGpuMeshSnapshot(version = System.nanoTime())
+                    model to snapshot
                 }
                 _uiState.update {
                     it.copy(
                         isLoadingModel = false,
                         model = parsed,
+                        gpuMesh = gpuMesh,
                         errorMessage = if (parsed.points.isEmpty()) {
                             "Local .ply file not present on this device (cloud metadata only)."
                         } else null
@@ -123,11 +135,64 @@ class Viewer3DViewModel(
                 _uiState.update {
                     it.copy(
                         isLoadingModel = false,
-                        errorMessage = e.localizedMessage ?: "Failed to parse 3D .ply file."
+                        errorMessage = e.localizedMessage ?: "Failed to load 3D mesh."
                     )
                 }
             }
         }
+    }
+
+    /**
+     * Generates (or reuses) a Blender-compatible `.glb`, `.obj`, or `.ply` file in the app's
+     * FileProvider-backed scans directory so the user can share or save it with zero storage permissions.
+     */
+    fun prepareExportFile(
+        format: ExportFormat,
+        onReady: (File) -> Unit
+    ) {
+        val currentMesh = _uiState.value.gpuMesh
+        val currentScan = _uiState.value.scan
+        if (currentMesh.isEmpty || currentScan == null) {
+            _uiState.update { it.copy(statusBanner = "No 3D mesh available to export.") }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isExporting = true, statusBanner = "Preparing ${format.displayName}…") }
+            try {
+                val outFile = withContext(Dispatchers.IO) {
+                    val dir = scanRepository.getScansDirectory()
+                    val target = File(dir, "${currentScan.id}.${format.extension}")
+                    if (!target.exists() || target.length() == 0L) {
+                        when (format) {
+                            ExportFormat.GLB -> MeshExporters.writeGlb(target, currentMesh)
+                            ExportFormat.OBJ -> MeshExporters.writeObj(target, currentMesh)
+                            ExportFormat.PLY -> MeshExporters.writePly(target, currentMesh)
+                        }
+                    }
+                    target
+                }
+                _uiState.update {
+                    it.copy(
+                        isExporting = false,
+                        statusBanner = "${format.extension.uppercase()} ready (${outFile.length() / 1024} KB)"
+                    )
+                }
+                onReady(outFile)
+            } catch (e: Exception) {
+                Log.e(TAG, "Export failed", e)
+                _uiState.update {
+                    it.copy(
+                        isExporting = false,
+                        statusBanner = "Export failed: ${e.localizedMessage}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun setStatusBanner(message: String?) {
+        _uiState.update { it.copy(statusBanner = message) }
     }
 
     private fun observeMeasurements() {
@@ -148,7 +213,7 @@ class Viewer3DViewModel(
                     if (firestoreError == null && error is CancellationException) throw error
                     Log.w(TAG, "Cloud measurements sync error: ${firestoreError?.message ?: error.message}")
                 }
-                .collect { /* synced into Room */ }
+                .collect { }
         }
     }
 
@@ -220,7 +285,7 @@ class Viewer3DViewModel(
             _uiState.update {
                 it.copy(
                     pendingMeasureStart = worldPoint,
-                    statusBanner = "Pin A placed — tap second point to measure distance"
+                    statusBanner = "Pin A placed — tap second point on mesh"
                 )
             }
         } else {
