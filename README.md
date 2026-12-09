@@ -34,3 +34,7 @@ The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`. For sig
 The VoxelScan pipeline replayed **89 RGB-D frames** from a recorded lounge using the dataset's depth maps and camera poses. It exported a textured GLB with **126,720 triangles** and a **2848 × 2848** texture atlas. The export passed Khronos glTF validation with zero errors and warnings, and Blender opened and rendered it. This check exercised the recorded-frame reconstruction and export pipeline. Live Android capture requires a separate test on a phone. [Open3D Lounge RGB-D dataset](https://www.open3d.org/docs/latest/python_api/open3d.data.LoungeRGBDImages.html)
 
 RoomAR served as a reference for using measured room boundaries. VoxelScan's photo-texturing pipeline projects camera pixels onto the reconstructed geometry. [RoomAR](https://github.com/colbehr/RoomAR)
+
+## License
+
+VoxelScan is available under the [MIT License](LICENSE). Third-party assets and dependencies retain their respective licenses.
