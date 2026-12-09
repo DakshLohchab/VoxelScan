@@ -618,11 +618,15 @@ fun ScannerScreen(
         AlertDialog(
             onDismissRequest = { showFinishDialog = false },
             containerColor = MaterialTheme.colorScheme.surface,
-            title = { Text("Build Complete 3D Mesh") },
+            title = { Text("Build 3D scan") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "${state.roomCoverage.coveragePercent}% room coverage · ${numFmt.format(state.triangleCount)} live triangles from ${numFmt.format(state.pointCount)} TSDF voxels. SurfaceMeshGenerator will close gaps, complete floor/walls, remove floating noise, and export GLB/OBJ/PLY.",
+                        text = if (state.captureMode == CaptureMode.ARCORE_DEPTH) {
+                            "GLB includes camera textures where photos and depth agree."
+                        } else {
+                            "Demo geometry exports to GLB, OBJ and PLY."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

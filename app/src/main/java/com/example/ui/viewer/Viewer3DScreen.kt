@@ -671,7 +671,9 @@ fun Viewer3DScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         RenderModeChip(
-                            label = stringResource(R.string.render_shaded),
+                            label = stringResource(
+                                if (state.gpuMesh.photoTexture != null) R.string.render_photo else R.string.render_shaded
+                            ),
                             selected = state.renderMode == RenderMode.SHADED_SURFACE,
                             onClick = { viewModel.setRenderMode(RenderMode.SHADED_SURFACE) },
                             modifier = Modifier
@@ -826,7 +828,7 @@ fun Viewer3DScreen(
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = "Open directly in Blender via File → Import → glTF 2.0 (.glb) or Wavefront (.obj) with smooth normals and vertex colors intact.",
+                    text = "Choose GLB to export the model with its camera textures when available. OBJ and PLY carry vertex colors.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -845,7 +847,7 @@ fun Viewer3DScreen(
 
                 ExportFormatRow(
                     title = "Blender / glTF 2.0 (.glb)",
-                    subtitle = "Recommended — smooth PBR mesh + vertex colors",
+                    subtitle = "Carries room photos when available",
                     enabled = !state.isExporting,
                     onShare = {
                         viewModel.prepareExportFile(ExportFormat.GLB) { file ->

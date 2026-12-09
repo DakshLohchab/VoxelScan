@@ -11,9 +11,11 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.FileWriter
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
+import org.json.JSONObject
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
@@ -35,8 +37,10 @@ object MeshExporters {
      */
     fun writeGlb(file: File, mesh: GpuMeshSnapshot) {
         if (mesh.isEmpty) return
-        val vCount = mesh.vertexCount
         val iCount = mesh.indices.size
+        val photo = mesh.photoTexture?.takeIf { it.cornerUv.size == iCount * 2 }
+        // A vertex shared by two triangles can have a different UV on each side of the seam.
+        val vCount = if (photo == null) mesh.vertexCount else iCount
 
         // Center mesh at origin on X/Z with floor at Y=0 so Blender & AR placement frame it cleanly
         val cx = mesh.bounds.center.x
@@ -52,16 +56,17 @@ object MeshExporters {
 
         val posBytes = vCount * 12
         val normBytes = vCount * 12
-        val colBytes = vCount * 12
+        val appearanceBytes = vCount * if (photo == null) 12 else 8
         val idxBytes = iCount * 4
-        val rawBinLength = posBytes + normBytes + colBytes + idxBytes
+        val geometryBytes = posBytes + normBytes + appearanceBytes + idxBytes
+        val rawBinLength = geometryBytes + (photo?.png?.size ?: 0)
         val paddedBinLength = (rawBinLength + 3) and 3.inv()
 
-        val binBuf = ByteBuffer.allocate(paddedBinLength).order(ByteOrder.LITTLE_ENDIAN)
+        val binBuf = ByteBuffer.allocate(geometryBytes).order(ByteOrder.LITTLE_ENDIAN)
 
         // 0: POSITION (VEC3 float)
         for (v in 0 until vCount) {
-            val o = v * 3
+            val o = (if (photo == null) v else mesh.indices[v]) * 3
             val px = mesh.positions[o] - cx
             val py = mesh.positions[o + 1] - cy
             val pz = mesh.positions[o + 2] - cz
@@ -77,53 +82,55 @@ object MeshExporters {
         }
         // 1: NORMAL (VEC3 float)
         for (v in 0 until vCount) {
-            val o = v * 3
+            val o = (if (photo == null) v else mesh.indices[v]) * 3
             binBuf.putFloat(mesh.normals[o])
             binBuf.putFloat(mesh.normals[o + 1])
             binBuf.putFloat(mesh.normals[o + 2])
         }
-        // 2: COLOR_0 (VEC3 float, linear-ish RGB 0..1)
-        for (v in 0 until vCount) {
-            val o = v * 3
-            binBuf.putFloat(mesh.colors[o].coerceIn(0f, 1f))
-            binBuf.putFloat(mesh.colors[o + 1].coerceIn(0f, 1f))
-            binBuf.putFloat(mesh.colors[o + 2].coerceIn(0f, 1f))
+        // 2: COLOR_0 for legacy meshes, or TEXCOORD_0 for photographed meshes.
+        if (photo == null) {
+            for (color in mesh.colors) binBuf.putFloat(color.coerceIn(0f, 1f))
+        } else {
+            for (coordinate in photo.cornerUv) binBuf.putFloat(coordinate)
         }
-        // 3: INDICES (SCALAR uint32)
-        for (idx in mesh.indices) {
-            binBuf.putInt(idx)
-        }
-        while (binBuf.position() < paddedBinLength) {
-            binBuf.put(0)
+        for (i in mesh.indices.indices) {
+            binBuf.putInt(if (photo == null) mesh.indices[i] else i)
         }
 
         val normOffset = posBytes
-        val colOffset = normOffset + normBytes
-        val idxOffset = colOffset + colBytes
+        val appearanceOffset = normOffset + normBytes
+        val idxOffset = appearanceOffset + appearanceBytes
 
         val jsonStr = buildString(1024) {
             append("""{"asset":{"version":"2.0","generator":"VoxelScan Mobile3DRecon TSDF Engine"},""")
             append(""""scene":0,"scenes":[{"nodes":[0]}],""")
             append(""""nodes":[{"mesh":0,"name":"VoxelScanMesh"}],""")
-            append(""""materials":[{"name":"ScannedSurface","doubleSided":true,"pbrMetallicRoughness":{"baseColorFactor":[1.0,1.0,1.0,1.0],"metallicFactor":0.05,"roughnessFactor":0.78}}],""")
-            append(""""meshes":[{"name":"ReconstructedRoom","primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"COLOR_0":2},"indices":3,"material":0}]}],""")
+            if (photo == null) {
+                append(""""materials":[{"name":"ScannedSurface","doubleSided":true,"pbrMetallicRoughness":{"baseColorFactor":[1.0,1.0,1.0,1.0],"metallicFactor":0.05,"roughnessFactor":0.78}}],""")
+                append(""""meshes":[{"name":"ReconstructedRoom","primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"COLOR_0":2},"indices":3,"material":0}]}],""")
+            } else {
+                append(""""extensionsUsed":["KHR_materials_unlit"],"extras":{"voxelScanCornerTexture":true},""")
+                append(""""materials":[{"name":"RoomPhotographs","doubleSided":true,"extensions":{"KHR_materials_unlit":{}},"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0,"roughnessFactor":1}}],""")
+                append(""""meshes":[{"name":"ReconstructedRoom","primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3,"material":0}]}],""")
+                append(""""textures":[{"source":0,"sampler":0}],"images":[{"bufferView":4,"mimeType":"image/png"}],""")
+                append(""""samplers":[{"magFilter":9729,"minFilter":9729,"wrapS":33071,"wrapT":33071}],""")
+            }
             append(""""buffers":[{"byteLength":$rawBinLength}],""")
             append(""""bufferViews":[""")
             append("""{"buffer":0,"byteOffset":0,"byteLength":$posBytes,"target":34962},""")
             append("""{"buffer":0,"byteOffset":$normOffset,"byteLength":$normBytes,"target":34962},""")
-            append("""{"buffer":0,"byteOffset":$colOffset,"byteLength":$colBytes,"target":34962},""")
+            append("""{"buffer":0,"byteOffset":$appearanceOffset,"byteLength":$appearanceBytes,"target":34962},""")
             append("""{"buffer":0,"byteOffset":$idxOffset,"byteLength":$idxBytes,"target":34963}""")
+            if (photo != null) {
+                append(""",{"buffer":0,"byteOffset":$geometryBytes,"byteLength":${photo.png.size}}""")
+            }
             append("""],""")
             append(""""accessors":[""")
-            append(
-                String.format(
-                    Locale.US,
-                    """{"bufferView":0,"componentType":5126,"count":%d,"type":"VEC3","min":[%.5f,%.5f,%.5f],"max":[%.5f,%.5f,%.5f]},""",
-                    vCount, minX, minY, minZ, maxX, maxY, maxZ
-                )
-            )
+            // Use round-trip float precision so accessor bounds match the binary vertex data.
+            append("""{"bufferView":0,"componentType":5126,"count":$vCount,"type":"VEC3","min":[$minX,$minY,$minZ],"max":[$maxX,$maxY,$maxZ]},""")
             append("""{"bufferView":1,"componentType":5126,"count":$vCount,"type":"VEC3"},""")
-            append("""{"bufferView":2,"componentType":5126,"count":$vCount,"type":"VEC3"},""")
+            val appearanceType = if (photo == null) "VEC3" else "VEC2"
+            append("""{"bufferView":2,"componentType":5126,"count":$vCount,"type":"$appearanceType"},""")
             append("""{"bufferView":3,"componentType":5125,"count":$iCount,"type":"SCALAR"}""")
             append("""]}""")
         }
@@ -151,6 +158,56 @@ object MeshExporters {
             out.write(jsonChunk)
             out.write(binHeader.array())
             out.write(binBuf.array())
+            if (photo != null) out.write(photo.png)
+            repeat(paddedBinLength - rawBinLength) { out.write(0) }
+        }
+    }
+
+    /**
+     * Loads the atlas from a VoxelScan GLB alongside its PLY geometry. Both exports preserve
+     * triangle order, so the studio can keep the PLY's world coordinates for measurements.
+     */
+    fun readGlbPhotoTexture(file: File, cornerCount: Int): ScanPhotoTexture? {
+        if (!file.isFile || file.length() < 28 || cornerCount <= 0) return null
+        RandomAccessFile(file, "r").use { input ->
+            fun intLe() = Integer.reverseBytes(input.readInt())
+            if (intLe() != 0x46546C67 || intLe() != 2 || intLe().toLong() != input.length()) return null
+            val jsonSize = intLe()
+            if (intLe() != 0x4E4F534A || jsonSize !in 1..65_536 || jsonSize + 28L > input.length()) return null
+            val jsonBytes = ByteArray(jsonSize)
+            input.readFully(jsonBytes)
+            val json = JSONObject(String(jsonBytes, Charsets.UTF_8))
+            if (json.optJSONObject("extras")?.optBoolean("voxelScanCornerTexture") != true) return null
+            val binSize = intLe()
+            if (intLe() != 0x004E4942 || input.filePointer + binSize != input.length()) return null
+            val binStart = input.filePointer
+
+            val uvAccessor = json.getJSONArray("accessors").getJSONObject(2)
+            if (uvAccessor.getInt("count") != cornerCount || uvAccessor.getString("type") != "VEC2" ||
+                uvAccessor.getInt("componentType") != 5126
+            ) return null
+            val views = json.getJSONArray("bufferViews")
+            val uvView = views.getJSONObject(uvAccessor.getInt("bufferView"))
+            val uvStart = uvView.getInt("byteOffset")
+            val uvSize = uvView.getInt("byteLength")
+            if (uvStart < 0 || uvSize.toLong() != cornerCount * 8L || uvStart.toLong() + uvSize > binSize) return null
+            input.seek(binStart + uvStart)
+            val uvBytes = ByteArray(uvSize)
+            input.readFully(uvBytes)
+            val uv = FloatArray(cornerCount * 2)
+            ByteBuffer.wrap(uvBytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(uv)
+            if (uv.any { it !in 0f..1f }) return null
+
+            val image = json.getJSONArray("images").getJSONObject(0)
+            if (image.getString("mimeType") != "image/png") return null
+            val pngView = views.getJSONObject(image.getInt("bufferView"))
+            val pngStart = pngView.getInt("byteOffset")
+            val pngSize = pngView.getInt("byteLength")
+            if (pngStart < 0 || pngSize !in 1..40_000_000 || pngStart.toLong() + pngSize > binSize) return null
+            input.seek(binStart + pngStart)
+            val png = ByteArray(pngSize)
+            input.readFully(png)
+            return ScanPhotoTexture(uv, png)
         }
     }
 

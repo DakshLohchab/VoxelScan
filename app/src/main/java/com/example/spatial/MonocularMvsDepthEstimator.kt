@@ -48,7 +48,8 @@ class CapturedArFramePacket(
     val colorHeight: Int,
     val rgbPacked: IntArray?,
     val luma: ByteArray?,
-    val meanLuma: Float
+    val meanLuma: Float,
+    val photo: CameraColorImage? = null
 )
 
 /**
@@ -127,7 +128,8 @@ class MonocularMvsDepthEstimator(
             timestampNs: Long,
             targetDepthMaxWidth: Int = 144,
             mvsColorWidth: Int = 128,
-            mvsColorHeight: Int = 96
+            mvsColorHeight: Int = 96,
+            capturePhoto: Boolean = false
         ): CapturedArFramePacket? {
             if (depthImage == null && cameraImage == null) return null
 
@@ -213,67 +215,20 @@ class MonocularMvsDepthEstimator(
             // Copy downscaled color + luma from cameraImage (aligned to depth size if present, else MVS size)
             val colorW = if (depthW > 0) depthW else mvsColorWidth
             val colorH = if (depthH > 0) depthH else mvsColorHeight
-            var rgbArr: IntArray? = null
-            var lumaArr: ByteArray? = null
-            var meanLuma = 128f
+            val color = cameraImage?.let { readCameraColor(it, colorW, colorH, captureLuma = true) }
+            val photo = if (capturePhoto && cameraImage != null && color != null &&
+                color.meanLuma >= 28f
+            ) {
+                val scale = min(1f, 640f / max(cameraImage.width, cameraImage.height))
+                readCameraColor(
+                    cameraImage,
+                    (cameraImage.width * scale).toInt().coerceAtLeast(1),
+                    (cameraImage.height * scale).toInt().coerceAtLeast(1),
+                    captureLuma = false
+                )?.image
+            } else null
 
-            if (cameraImage != null && cameraImage.width >= 16 && cameraImage.height >= 16) {
-                val srcW = cameraImage.width
-                val srcH = cameraImage.height
-                val yPlane = cameraImage.planes.getOrNull(0)
-                val uPlane = cameraImage.planes.getOrNull(1)
-                val vPlane = cameraImage.planes.getOrNull(2)
-                if (yPlane != null) {
-                    val rgb = IntArray(colorW * colorH)
-                    val luma = ByteArray(colorW * colorH)
-                    val yBuf = yPlane.buffer
-                    val yRowStride = yPlane.rowStride
-                    val yPixStride = yPlane.pixelStride
-                    val uBuf = uPlane?.buffer
-                    val uRowStride = uPlane?.rowStride ?: 0
-                    val uPixStride = uPlane?.pixelStride ?: 0
-                    val vBuf = vPlane?.buffer
-                    val vRowStride = vPlane?.rowStride ?: 0
-                    val vPixStride = vPlane?.pixelStride ?: 0
-
-                    var lumaSum = 0L
-                    for (y in 0 until colorH) {
-                        val sv = ((y.toFloat() / colorH) * (srcH - 1)).toInt().coerceIn(0, srcH - 1)
-                        val yRow = sv * yRowStride
-                        val uvRow = sv / 2
-                        for (x in 0 until colorW) {
-                            val su = ((x.toFloat() / colorW) * (srcW - 1)).toInt().coerceIn(0, srcW - 1)
-                            val yIdx = yRow + su * yPixStride
-                            val yv = if (yIdx < yBuf.limit()) yBuf.get(yIdx).toInt() and 0xFF else 128
-                            val idx = y * colorW + x
-                            luma[idx] = yv.toByte()
-                            lumaSum += yv
-
-                            var r = yv
-                            var g = yv
-                            var b = yv
-                            if (uBuf != null && vBuf != null) {
-                                val uvCol = su / 2
-                                val uIdx = uvRow * uRowStride + uvCol * uPixStride
-                                val vIdx = uvRow * vRowStride + uvCol * vPixStride
-                                if (uIdx < uBuf.limit() && vIdx < vBuf.limit()) {
-                                    val uv = (uBuf.get(uIdx).toInt() and 0xFF) - 128
-                                    val vv = (vBuf.get(vIdx).toInt() and 0xFF) - 128
-                                    r = (yv + 1.402f * vv).toInt().coerceIn(0, 255)
-                                    g = (yv - 0.344136f * uv - 0.714136f * vv).toInt().coerceIn(0, 255)
-                                    b = (yv + 1.772f * uv).toInt().coerceIn(0, 255)
-                                }
-                            }
-                            rgb[idx] = (r shl 16) or (g shl 8) or b
-                        }
-                    }
-                    rgbArr = rgb
-                    lumaArr = luma
-                    meanLuma = lumaSum.toFloat() / (colorW * colorH).coerceAtLeast(1)
-                }
-            }
-
-            if (depthArr == null && lumaArr == null) return null
+            if (depthArr == null && color == null) return null
 
             return CapturedArFramePacket(
                 timestampNs = timestampNs,
@@ -299,10 +254,64 @@ class MonocularMvsDepthEstimator(
                 validDepthPixels = validDepthPixels,
                 colorWidth = colorW,
                 colorHeight = colorH,
-                rgbPacked = rgbArr,
-                luma = lumaArr,
-                meanLuma = meanLuma
+                rgbPacked = color?.image?.pixels,
+                luma = color?.luma,
+                meanLuma = color?.meanLuma ?: 128f,
+                photo = photo
             )
+        }
+
+        private data class CameraSamples(
+            val image: CameraColorImage,
+            val luma: ByteArray?,
+            val meanLuma: Float
+        )
+
+        private fun readCameraColor(
+            image: Image,
+            width: Int,
+            height: Int,
+            captureLuma: Boolean
+        ): CameraSamples? {
+            if (image.width < 16 || image.height < 16) return null
+            val planes = image.planes
+            val yPlane = planes.getOrNull(0) ?: return null
+            val uPlane = planes.getOrNull(1)
+            val vPlane = planes.getOrNull(2)
+            val yBuffer = yPlane.buffer
+            val uBuffer = uPlane?.buffer
+            val vBuffer = vPlane?.buffer
+            val uRowStride = uPlane?.rowStride ?: 0
+            val vRowStride = vPlane?.rowStride ?: 0
+            val uPixelStride = uPlane?.pixelStride ?: 0
+            val vPixelStride = vPlane?.pixelStride ?: 0
+            val pixels = IntArray(width * height)
+            val luma = if (captureLuma) ByteArray(width * height) else null
+            var lumaSum = 0L
+
+            for (y in 0 until height) {
+                val sourceY = y * image.height / height
+                val yRow = sourceY * yPlane.rowStride
+                val uRow = sourceY / 2 * uRowStride
+                val vRow = sourceY / 2 * vRowStride
+                for (x in 0 until width) {
+                    val sourceX = x * image.width / width
+                    val yIndex = yRow + sourceX * yPlane.pixelStride
+                    val uIndex = uRow + sourceX / 2 * uPixelStride
+                    val vIndex = vRow + sourceX / 2 * vPixelStride
+                    val yValue = if (yIndex < yBuffer.limit()) yBuffer.get(yIndex).toInt() and 255 else 128
+                    val u = if (uBuffer != null && uIndex < uBuffer.limit()) (uBuffer.get(uIndex).toInt() and 255) - 128 else 0
+                    val v = if (vBuffer != null && vIndex < vBuffer.limit()) (vBuffer.get(vIndex).toInt() and 255) - 128 else 0
+                    val index = y * width + x
+                    luma?.set(index, yValue.toByte())
+                    lumaSum += yValue
+                    val r = (yValue + 1.402f * v).toInt().coerceIn(0, 255)
+                    val g = (yValue - 0.344136f * u - 0.714136f * v).toInt().coerceIn(0, 255)
+                    val b = (yValue + 1.772f * u).toInt().coerceIn(0, 255)
+                    pixels[index] = (r shl 16) or (g shl 8) or b
+                }
+            }
+            return CameraSamples(CameraColorImage(width, height, pixels), luma, lumaSum.toFloat() / pixels.size)
         }
     }
 

@@ -63,7 +63,7 @@ data class ScannerUiState(
     val voxelSizeCm: Int = 4,
     val sweepAngleRad: Float = 0f,
     val liveMesh: GpuMeshSnapshot = GpuMeshSnapshot.EMPTY,
-    val liveMeshOverlayMode: LiveMeshOverlayMode = LiveMeshOverlayMode.SHADED,
+    val liveMeshOverlayMode: LiveMeshOverlayMode = LiveMeshOverlayMode.OFF,
     val detectedPlanes: List<DetectedPlane3D> = emptyList(),
     val roomCoverage: RoomCoverageState = RoomCoverageState(),
     val cameraViewMatrix: FloatArray? = null,
@@ -98,6 +98,7 @@ class SpatialScannerViewModel(
         ScannerUiState(
             captureMode = if (arCoreSupported) CaptureMode.ARCORE_DEPTH else CaptureMode.SIMULATION_FALLBACK,
             depthSourceMode = if (arCoreSupported) DepthSourceMode.ARCORE_DEPTH else DepthSourceMode.SIMULATION,
+            liveMeshOverlayMode = if (arCoreSupported) LiveMeshOverlayMode.OFF else LiveMeshOverlayMode.SHADED,
             trackingHealth = if (arCoreSupported) TrackingHealth.INITIALIZING else TrackingHealth.SIMULATION_FALLBACK,
             arSessionError = if (!arCoreSupported) {
                 "ARCore is not supported on this device. You can retry or preview the Demo Room."
@@ -107,6 +108,8 @@ class SpatialScannerViewModel(
     val uiState: StateFlow<ScannerUiState> = _uiState.asStateFlow()
 
     private var lastFrameIngestMs = 0L
+    private var lastPhotoCaptureMs = 0L
+    private var frameIngestJob: Job? = null
     private var lastPlaneSyncMs = 0L
     private var lastFeatureSeedMs = 0L
     private var lastMlKitMs = 0L
@@ -128,6 +131,7 @@ class SpatialScannerViewModel(
 
         if (current.capturePhase == CapturePhase.IDLE) {
             accumulator.clear()
+            lastPhotoCaptureMs = 0L
             simStepIndex = 0
         }
 
@@ -138,7 +142,7 @@ class SpatialScannerViewModel(
                 roomCoverage = accumulator.snapshotCoverage(),
                 errorMessage = null,
                 statusNotice = if (it.captureMode == CaptureMode.ARCORE_DEPTH) {
-                    "Scanning real room — sweep floor first, then pan 360°"
+                    "Walk slowly around the room. Keep each wall, corner, and object in view as you move."
                 } else {
                     "Demo Room preview active"
                 }
@@ -202,6 +206,7 @@ class SpatialScannerViewModel(
         _uiState.update {
             it.copy(
                 captureMode = CaptureMode.ARCORE_DEPTH,
+                liveMeshOverlayMode = LiveMeshOverlayMode.OFF,
                 depthSourceMode = DepthSourceMode.ARCORE_DEPTH,
                 trackingHealth = TrackingHealth.INITIALIZING,
                 arSessionError = null,
@@ -219,6 +224,7 @@ class SpatialScannerViewModel(
         _uiState.update {
             it.copy(
                 captureMode = CaptureMode.SIMULATION_FALLBACK,
+                liveMeshOverlayMode = LiveMeshOverlayMode.SHADED,
                 depthSourceMode = DepthSourceMode.SIMULATION,
                 trackingHealth = TrackingHealth.SIMULATION_FALLBACK,
                 arSessionError = null,
@@ -448,6 +454,7 @@ class SpatialScannerViewModel(
         // CRITICAL: Copy native ARCore depth + camera buffers & intrinsics SYNCHRONOUSLY on the
         // ARCore frame thread and close native Images IMMEDIATELY so background threads NEVER
         // access expired/closed ARCore handles!
+        val capturePhoto = nowMs - lastPhotoCaptureMs >= 500L
         var depthImg: android.media.Image? = null
         var camImg: android.media.Image? = null
         val capturedPacket = try {
@@ -470,7 +477,8 @@ class SpatialScannerViewModel(
                 cameraImage = camImg,
                 cameraPose = camera.pose,
                 intrinsics = camera.imageIntrinsics,
-                timestampNs = frame.timestamp
+                timestampNs = frame.timestamp,
+                capturePhoto = capturePhoto
             )
         } catch (t: Throwable) {
             Log.w(SCANNER_TAG, "ARCore packet capture skipped", t)
@@ -485,7 +493,8 @@ class SpatialScannerViewModel(
             return
         }
 
-        viewModelScope.launch(Dispatchers.Default) {
+        if (capturedPacket.photo != null) lastPhotoCaptureMs = nowMs
+        frameIngestJob = viewModelScope.launch(Dispatchers.Default) {
             try {
                 val res = accumulator.ingestCapturedArPacket(capturedPacket)
                 val updatedHealth = if (res.meanLuma != null && res.meanLuma < 28f) {
@@ -647,6 +656,7 @@ class SpatialScannerViewModel(
 
         viewModelScope.launch {
             try {
+                frameIngestJob?.join()
                 if (accumulator.triangleCount() < 120 && _uiState.value.captureMode == CaptureMode.SIMULATION_FALLBACK) {
                     withContext(Dispatchers.Default) {
                         for (s in 0 until 32) {
@@ -670,6 +680,9 @@ class SpatialScannerViewModel(
                     accumulator.buildModelAndExport(
                         outputDir = scanRepository.getScansDirectory(),
                         scanId = scanId,
+                        // RoomAR uses observed room boundaries. Preserve tracked planes for real
+                        // scans and reserve extrapolated walls/floors for the synthetic demo.
+                        completeRoom = _uiState.value.captureMode == CaptureMode.SIMULATION_FALLBACK,
                         onProgress = { stage ->
                             _uiState.update { it.copy(buildProgressLabel = stage) }
                         }

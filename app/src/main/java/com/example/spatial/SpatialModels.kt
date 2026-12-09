@@ -72,6 +72,11 @@ data class BoundingBox3D(
     }
 }
 
+data class CameraColorImage(val width: Int, val height: Int, val pixels: IntArray)
+
+/** UVs are indexed by triangle corner since adjoining triangles can use different photos. */
+data class ScanPhotoTexture(val cornerUv: FloatArray, val png: ByteArray)
+
 data class GpuMeshSnapshot(
     val positions: FloatArray,
     val normals: FloatArray,
@@ -80,7 +85,8 @@ data class GpuMeshSnapshot(
     val vertexCount: Int,
     val triangleCount: Int,
     val bounds: BoundingBox3D,
-    val version: Long
+    val version: Long,
+    val photoTexture: ScanPhotoTexture? = null
 ) {
     val isEmpty: Boolean get() = vertexCount == 0 || triangleCount == 0
 

@@ -1,9 +1,11 @@
 package com.example.render
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.graphics.PixelFormat
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
+import android.opengl.GLUtils
 import android.opengl.Matrix
 import com.example.spatial.CameraControlMode
 import com.example.spatial.GpuMeshSnapshot
@@ -129,6 +131,8 @@ class GpuMeshGlRenderer(
     private var triIboId = 0
     private var wireIboId = 0
     private var gridVboId = 0
+    private var photoTextureId = 0
+    private var meshStrideFloats = 9
 
     private var triIndexCount = 0
     private var wireIndexCount = 0
@@ -189,6 +193,7 @@ class GpuMeshGlRenderer(
         GLES30.glEnable(GLES30.GL_BLEND)
         GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
 
+        photoTextureId = 0
         meshProgram = buildProgram(MESH_VERTEX_SHADER, MESH_FRAGMENT_SHADER)
         gridProgram = buildProgram(GRID_VERTEX_SHADER, GRID_FRAGMENT_SHADER)
 
@@ -316,13 +321,23 @@ class GpuMeshGlRenderer(
         GLES30.glUniform1f(uSpanY, (curMaxY - curMinY).coerceAtLeast(0.15f))
 
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vboId)
-        val stride = 9 * 4 // 36 bytes per vertex
+        val stride = meshStrideFloats * Float.SIZE_BYTES
         GLES30.glEnableVertexAttribArray(0)
         GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, stride, 0)
         GLES30.glEnableVertexAttribArray(1)
         GLES30.glVertexAttribPointer(1, 3, GLES30.GL_FLOAT, false, stride, 3 * 4)
         GLES30.glEnableVertexAttribArray(2)
         GLES30.glVertexAttribPointer(2, 3, GLES30.GL_FLOAT, false, stride, 6 * 4)
+
+        val showPhotos = !isTranslucentArOverlay && curRenderMode == RenderMode.SHADED_SURFACE && photoTextureId != 0
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(meshProgram, "uShowPhotos"), if (showPhotos) 1 else 0)
+        if (showPhotos) {
+            GLES30.glEnableVertexAttribArray(3)
+            GLES30.glVertexAttribPointer(3, 2, GLES30.GL_FLOAT, false, stride, 9 * Float.SIZE_BYTES)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, photoTextureId)
+            GLES30.glUniform1i(GLES30.glGetUniformLocation(meshProgram, "uPhotoAtlas"), 0)
+        }
 
         if (isTranslucentArOverlay) {
             if (curLiveMode == LiveMeshOverlayMode.SHADED) {
@@ -378,49 +393,44 @@ class GpuMeshGlRenderer(
         GLES30.glDisableVertexAttribArray(0)
         GLES30.glDisableVertexAttribArray(1)
         GLES30.glDisableVertexAttribArray(2)
+        if (showPhotos) {
+            GLES30.glDisableVertexAttribArray(3)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        }
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
         GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, 0)
     }
 
     private fun uploadMeshBuffers(mesh: GpuMeshSnapshot) {
+        if (photoTextureId != 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(photoTextureId), 0)
+            photoTextureId = 0
+        }
         if (mesh.isEmpty) {
             triIndexCount = 0
             wireIndexCount = 0
             return
         }
 
-        val vCount = mesh.vertexCount
-        val interleaved = FloatArray(vCount * 9)
-        for (v in 0 until vCount) {
-            val s = v * 3
-            val d = v * 9
-            interleaved[d] = mesh.positions[s]
-            interleaved[d + 1] = mesh.positions[s + 1]
-            interleaved[d + 2] = mesh.positions[s + 2]
-            interleaved[d + 3] = mesh.normals[s]
-            interleaved[d + 4] = mesh.normals[s + 1]
-            interleaved[d + 5] = mesh.normals[s + 2]
-            interleaved[d + 6] = mesh.colors[s]
-            interleaved[d + 7] = mesh.colors[s + 1]
-            interleaved[d + 8] = mesh.colors[s + 2]
+        val photo = mesh.photoTexture?.takeIf { !isTranslucentArOverlay && it.cornerUv.size == mesh.indices.size * 2 }
+        photoTextureId = photo?.let { uploadPhotoAtlas(it.png) } ?: 0
+        val cornerUv = if (photoTextureId != 0) photo?.cornerUv else null
+        meshStrideFloats = if (cornerUv == null) 9 else 11
+        val vertexCount = if (cornerUv == null) mesh.vertexCount else mesh.indices.size
+        val vertexBytes = vertexCount * meshStrideFloats * Float.SIZE_BYTES
+        val vboBuf = ByteBuffer.allocateDirect(vertexBytes).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        for (v in 0 until vertexCount) {
+            val source = (if (cornerUv == null) v else mesh.indices[v]) * 3
+            vboBuf.put(mesh.positions, source, 3)
+            vboBuf.put(mesh.normals, source, 3)
+            vboBuf.put(mesh.colors, source, 3)
+            if (cornerUv != null) vboBuf.put(cornerUv, v * 2, 2)
         }
-
-        val vboBuf = ByteBuffer.allocateDirect(interleaved.size * 4)
-            .order(ByteOrder.nativeOrder())
-            .asFloatBuffer()
-            .apply {
-                put(interleaved)
-                position(0)
-            }
+        vboBuf.position(0)
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vboId)
-        GLES30.glBufferData(
-            GLES30.GL_ARRAY_BUFFER,
-            interleaved.size * 4,
-            vboBuf,
-            GLES30.GL_DYNAMIC_DRAW
-        )
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, vertexBytes, vboBuf, GLES30.GL_DYNAMIC_DRAW)
 
-        val triIndices = mesh.indices
+        val triIndices = if (cornerUv == null) mesh.indices else IntArray(mesh.indices.size) { it }
         val triBuf = ByteBuffer.allocateDirect(triIndices.size * 4)
             .order(ByteOrder.nativeOrder())
             .asIntBuffer()
@@ -469,6 +479,36 @@ class GpuMeshGlRenderer(
 
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
         GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, 0)
+    }
+
+    private fun uploadPhotoAtlas(png: ByteArray): Int {
+        val size = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(png, 0, png.size, size)
+        val maxSize = IntArray(1)
+        GLES30.glGetIntegerv(GLES30.GL_MAX_TEXTURE_SIZE, maxSize, 0)
+        if (size.outWidth !in 1..minOf(3072, maxSize[0]) ||
+            size.outHeight !in 1..minOf(3072, maxSize[0])
+        ) return 0
+        val bitmap = BitmapFactory.decodeByteArray(png, 0, png.size) ?: return 0
+        val texture = IntArray(1)
+        GLES30.glGenTextures(1, texture, 0)
+        try {
+            if (texture[0] == 0) return 0
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texture[0])
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+            GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bitmap, 0)
+            if (GLES30.glGetError() != GLES30.GL_NO_ERROR) {
+                GLES30.glDeleteTextures(1, texture, 0)
+                return 0
+            }
+            return texture[0]
+        } finally {
+            bitmap.recycle()
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        }
     }
 
     private fun uploadStudioGrid(centerX: Float, floorY: Float, centerZ: Float) {
@@ -536,6 +576,7 @@ class GpuMeshGlRenderer(
             layout(location = 0) in vec3 aPos;
             layout(location = 1) in vec3 aNormal;
             layout(location = 2) in vec3 aColor;
+            layout(location = 3) in vec2 aPhotoUv;
 
             uniform mat4 uMvp;
             uniform mat4 uView;
@@ -544,12 +585,14 @@ class GpuMeshGlRenderer(
             out vec3 vColor;
             out vec3 vWorldPos;
             out vec3 vViewNormal;
+            out vec2 vPhotoUv;
 
             void main() {
                 vNormal = normalize(aNormal);
                 vColor = aColor;
                 vWorldPos = aPos;
                 vViewNormal = normalize(mat3(uView) * aNormal);
+                vPhotoUv = aPhotoUv;
                 gl_Position = uMvp * vec4(aPos, 1.0);
             }
         """
@@ -561,11 +604,14 @@ class GpuMeshGlRenderer(
             in vec3 vColor;
             in vec3 vWorldPos;
             in vec3 vViewNormal;
+            in vec2 vPhotoUv;
 
             uniform int uRenderMode; // 0=Shaded, 1=Clay, 2=Wireframe, 3=Height, 4=Live AR, 5=DarkCore
             uniform float uAlpha;
             uniform float uMinY;
             uniform float uSpanY;
+            uniform bool uShowPhotos;
+            uniform sampler2D uPhotoAtlas;
 
             out vec4 fragColor;
 
@@ -581,6 +627,10 @@ class GpuMeshGlRenderer(
             }
 
             void main() {
+                if (uShowPhotos) {
+                    fragColor = vec4(texture(uPhotoAtlas, vPhotoUv).rgb, uAlpha);
+                    return;
+                }
                 if (uRenderMode == 2) {
                     fragColor = vec4(0.0, 0.90, 1.0, uAlpha);
                     return;

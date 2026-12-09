@@ -1,13 +1,12 @@
 package com.example.spatial
 
-import android.media.Image
+import android.graphics.Bitmap
 import android.opengl.Matrix
-import com.google.ar.core.CameraIntrinsics
 import com.google.ar.core.Plane
-import com.google.ar.core.Pose
 import com.google.ar.core.TrackingState
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import java.io.ByteArrayOutputStream
 import java.io.File
 import kotlin.math.PI
 import kotlin.math.abs
@@ -61,6 +60,7 @@ class VoxelPointCloudAccumulator(
     )
     private val surfaceMeshGenerator = SurfaceMeshGenerator(defaultConfig = meshConfig)
 
+    private val roomPhotos = ArrayList<RoomPhoto>(40)
     private val poseHistory = ArrayList<CameraPoseRecord>(256)
     private val latestPlanes = LinkedHashMap<Int, DetectedPlane3D>()
     private var liveMeshSnapshot: GpuMeshSnapshot = GpuMeshSnapshot.EMPTY
@@ -92,6 +92,7 @@ class VoxelPointCloudAccumulator(
         tsdfVolume.clear()
         surfaceMeshGenerator.clear()
         poseHistory.clear()
+        roomPhotos.clear()
         latestPlanes.clear()
         liveMeshSnapshot = GpuMeshSnapshot.EMPTY
         latestCoverage = RoomCoverageState()
@@ -236,6 +237,14 @@ class VoxelPointCloudAccumulator(
                 )
             }
 
+            packet.photo?.let { image ->
+                val sx = image.width.toFloat() / packet.imgWidth
+                val sy = image.height.toFloat() / packet.imgHeight
+                rememberRoomPhoto(
+                    RoomPhoto(image, refinedFrame, packet.fx * sx, packet.fy * sy, packet.cx * sx, packet.cy * sy)
+                )
+            }
+
             tsdfVolume.integrateDepthFrame(refinedFrame)
             val changed = surfaceMeshGenerator.updateIncremental(tsdfVolume)
             if (changed) {
@@ -249,6 +258,29 @@ class VoxelPointCloudAccumulator(
                 coverage = latestCoverage
             )
         }
+    }
+
+    private fun rememberRoomPhoto(photo: RoomPhoto) {
+        val nearest = roomPhotos.minOfOrNull { it.distanceTo(photo) } ?: Float.MAX_VALUE
+        if (nearest < 0.025f) return
+        if (roomPhotos.size < 40) {
+            roomPhotos.add(photo)
+            return
+        }
+
+        // Replace an overlapping view only when the new image adds better room coverage.
+        var replace = -1
+        var smallestSeparation = nearest
+        for (i in roomPhotos.indices) {
+            for (j in i + 1 until roomPhotos.size) {
+                val separation = roomPhotos[i].distanceTo(roomPhotos[j])
+                if (separation < smallestSeparation) {
+                    replace = i
+                    smallestSeparation = separation
+                }
+            }
+        }
+        if (replace >= 0) roomPhotos[replace] = photo
     }
 
     /**
@@ -374,6 +406,7 @@ class VoxelPointCloudAccumulator(
     fun buildModelAndExport(
         outputDir: File,
         scanId: String,
+        completeRoom: Boolean = true,
         onProgress: ((String) -> Unit)? = null
     ): BuildResult {
         if (!outputDir.exists()) outputDir.mkdirs()
@@ -381,21 +414,39 @@ class VoxelPointCloudAccumulator(
         val volumeCopy: ScalableTsdfVolume
         val planesCopy: List<DetectedPlane3D>
         val posesCopy: List<CameraPoseRecord>
+        val photosCopy: List<RoomPhoto>
         synchronized(lock) {
             volumeCopy = tsdfVolume.deepCopy()
             planesCopy = latestPlanes.values.toList()
             posesCopy = poseHistory.toList()
+            photosCopy = roomPhotos.toList()
         }
 
-        val finalMesh = surfaceMeshGenerator.generateExportMesh(
+        val geometry = surfaceMeshGenerator.generateExportMesh(
             volume = volumeCopy,
             detectedPlanes = planesCopy,
-            config = meshConfig,
+            config = meshConfig.copy(enableFloorWallCompletion = completeRoom && meshConfig.enableFloorWallCompletion),
             onProgress = onProgress
         )
 
+        val atlas = if (photosCopy.isNotEmpty() && !geometry.isEmpty) {
+            onProgress?.invoke("Projecting room photos onto the mesh…")
+            RoomPhotoBaker.bake(geometry, photosCopy)
+        } else null
+        val finalMesh = if (atlas != null) {
+            val bitmap = Bitmap.createBitmap(atlas.pixels, atlas.width, atlas.height, Bitmap.Config.ARGB_8888)
+            val png = ByteArrayOutputStream()
+            try {
+                if (bitmap.compress(Bitmap.CompressFormat.PNG, 100, png)) {
+                    geometry.copy(photoTexture = ScanPhotoTexture(atlas.cornerUv, png.toByteArray()))
+                } else geometry
+            } finally {
+                bitmap.recycle()
+            }
+        } else geometry
+
         synchronized(lock) {
-            liveMeshSnapshot = finalMesh
+            liveMeshSnapshot = geometry
         }
 
         onProgress?.invoke("Exporting GLB, OBJ & PLY 3D files…")

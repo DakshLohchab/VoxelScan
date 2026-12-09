@@ -106,20 +106,30 @@ class Viewer3DViewModel(
                     )
                 }
                 if (!alreadyLoaded) {
-                    loadPlyFromDisk(entity.plyFilePath)
+                    loadMeshFromDisk(entity.plyFilePath, entity.glbFilePath)
                 }
             }
         }
     }
 
-    private fun loadPlyFromDisk(plyPath: String) {
+    private fun loadMeshFromDisk(plyPath: String, glbPath: String?) {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingModel = true, errorMessage = null) }
             try {
                 val (parsed, gpuMesh) = withContext(Dispatchers.Default) {
                     val model = PlyParser.parseFile(File(plyPath))
                     val snapshot = model.toGpuMeshSnapshot(version = System.nanoTime())
-                    model to snapshot
+                    val glb = glbPath?.let(::File)?.takeIf(File::isFile)
+                        ?: File(plyPath).resolveSibling("$scanId.glb").takeIf(File::isFile)
+                    val photo = glb?.let { file ->
+                        try {
+                            MeshExporters.readGlbPhotoTexture(file, snapshot.indices.size)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Could not read camera texture from GLB", e)
+                            null
+                        }
+                    }
+                    model to snapshot.copy(photoTexture = photo)
                 }
                 _uiState.update {
                     it.copy(
