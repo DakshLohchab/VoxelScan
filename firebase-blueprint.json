@@ -39,7 +39,7 @@
         },
         "captureMode": {
           "type": "string",
-          "enum": ["ARCORE_DEPTH", "SIMULATION_FALLBACK"],
+          "enum": ["ARCORE_DEPTH", "CAMERAX_IMU_MVS", "SIMULATION_FALLBACK"],
           "description": "Hardware sensor source used during capture."
         },
         "aiSummary": {

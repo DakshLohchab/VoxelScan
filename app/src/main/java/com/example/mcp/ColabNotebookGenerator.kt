@@ -133,7 +133,9 @@ object ColabNotebookGenerator {
 
                     def _encode_frames_gpu(frames, out_mp4, fps=60, use_nvenc=True):
                         h, w = frames[0].shape[:2]
-                        tmp_raw = out_mp4 + '.raw.mp4'
+                        base_tmp = f"/tmp/voxel_{int(time.time() * 1000)}_{os.getpid()}"
+                        tmp_raw = base_tmp + '.raw.mp4'
+                        tmp_fast = base_tmp + '.fast.mp4'
                         writer = imageio.get_writer(
                             tmp_raw,
                             fps=fps,
@@ -147,13 +149,21 @@ object ColabNotebookGenerator {
                         finally:
                             writer.close()
 
-                        # Fast-start MP4 atoms so Android ExoPlayer/MediaPlayer streams immediately
-                        subprocess.run([
-                            'ffmpeg', '-y', '-i', tmp_raw,
-                            '-c', 'copy', '-movflags', '+faststart', out_mp4
-                        ], check=True, capture_output=True)
-                        if os.path.exists(tmp_raw):
-                            os.remove(tmp_raw)
+                        try:
+                            # Fast-start MP4 atoms on local /tmp storage, then overwrite Drive target in place
+                            # so the Android-owned Drive file ID (drive.file scope) is preserved.
+                            subprocess.run([
+                                'ffmpeg', '-y', '-i', tmp_raw,
+                                '-c', 'copy', '-movflags', '+faststart', tmp_fast
+                            ], check=True, capture_output=True)
+                            with open(tmp_fast, 'rb') as src_f, open(out_mp4, 'wb') as dst_f:
+                                shutil.copyfileobj(src_f, dst_f)
+                                dst_f.flush()
+                                os.fsync(dst_f.fileno())
+                        finally:
+                            for p in (tmp_raw, tmp_fast):
+                                if os.path.exists(p):
+                                    os.remove(p)
 
                     def render_3d_video_on_gpu(
                         asset_path,
@@ -274,7 +284,7 @@ object ColabNotebookGenerator {
                 codeCell(
                     """
                     #@title 3. Start Live MCP Bridge (Drive Relay + HTTPS MCP Tunnel Server)
-                    import glob, json, os, secrets, subprocess, threading, time
+                    import asyncio, glob, json, os, secrets, subprocess, threading, time
                     from fastapi import FastAPI, Header, HTTPException, Request
                     import uvicorn
 
@@ -282,6 +292,8 @@ object ColabNotebookGenerator {
                     STATUS_FILE = os.path.join(MCP_ROOT, 'colab_worker_status.json')
                     MCP_BEARER_SECRET = secrets.token_urlsafe(24)
                     RENDER_JOBS = {}
+                    RENDER_JOBS_LOCK = threading.Lock()
+                    GPU_RENDER_LOCK = threading.Lock()
                     TUNNEL_URL = None
 
                     def write_status(active_job_id=None, progress=0, message='Ready for VoxelScan MCP commands'):
@@ -292,10 +304,11 @@ object ColabNotebookGenerator {
                         telem['lastHeartbeatEpochMs'] = int(time.time() * 1000)
                         if TUNNEL_URL:
                             telem['discoveredTunnelUrl'] = TUNNEL_URL
-                        tmp = STATUS_FILE + '.tmp'
-                        with open(tmp, 'w') as f:
+                        # Overwrite in place rather than os.replace() so Android's drive.file ownership stays intact
+                        with open(STATUS_FILE, 'w') as f:
                             json.dump(telem, f, indent=2)
-                        os.replace(tmp, STATUS_FILE)
+                            f.flush()
+                            os.fsync(f.fileno())
 
                     MCP_TOOLS = [
                         {
@@ -368,7 +381,8 @@ object ColabNotebookGenerator {
                             return get_gpu_telemetry()
                         if tool_name == 'get_render_job':
                             jid = args.get('job_id', '')
-                            return RENDER_JOBS.get(jid, {'jobId': jid, 'status': 'UNKNOWN'})
+                            with RENDER_JOBS_LOCK:
+                                return dict(RENDER_JOBS.get(jid, {'jobId': jid, 'status': 'UNKNOWN'}))
                         if tool_name in ('render_turntable_video', 'render_walkthrough_video', 'process_video_3dgs'):
                             jid = os.path.basename(str(job_id or f'job_{int(time.time())}'))
                             asset_name = os.path.basename(str(args['asset_filename']))
@@ -382,21 +396,24 @@ object ColabNotebookGenerator {
                             mode = 'walkthrough' if tool_name == 'render_walkthrough_video' else (
                                 'process_video_3dgs' if tool_name == 'process_video_3dgs' else 'turntable'
                             )
-                            RENDER_JOBS[jid] = {'jobId': jid, 'status': 'RENDERING', 'progressPercent': 5}
+                            with RENDER_JOBS_LOCK:
+                                RENDER_JOBS[jid] = {'jobId': jid, 'status': 'RENDERING', 'progressPercent': 5}
                             def on_prog(pct, msg):
-                                RENDER_JOBS[jid] = {'jobId': jid, 'status': 'RENDERING', 'progressPercent': pct, 'message': msg}
+                                with RENDER_JOBS_LOCK:
+                                    RENDER_JOBS[jid] = {'jobId': jid, 'status': 'RENDERING', 'progressPercent': pct, 'message': msg}
                                 write_status(jid, pct, msg)
-                            render_3d_video_on_gpu(
-                                asset_path=asset_path,
-                                out_mp4=out_path,
-                                mode=mode,
-                                poses_json_path=poses_path,
-                                width=int(args.get('width', 1920)),
-                                height=int(args.get('height', 1080)),
-                                fps=int(args.get('fps', 60)),
-                                duration_sec=int(args.get('duration_sec', 8)),
-                                progress_cb=on_prog
-                            )
+                            with GPU_RENDER_LOCK:
+                                render_3d_video_on_gpu(
+                                    asset_path=asset_path,
+                                    out_mp4=out_path,
+                                    mode=mode,
+                                    poses_json_path=poses_path,
+                                    width=int(args.get('width', 1920)),
+                                    height=int(args.get('height', 1080)),
+                                    fps=int(args.get('fps', 60)),
+                                    duration_sec=int(args.get('duration_sec', 8)),
+                                    progress_cb=on_prog
+                                )
                             res = {
                                 'jobId': jid,
                                 'status': 'COMPLETED',
@@ -404,7 +421,8 @@ object ColabNotebookGenerator {
                                 'outputFileName': out_name,
                                 'gpuName': get_gpu_telemetry()['gpuName']
                             }
-                            RENDER_JOBS[jid] = res
+                            with RENDER_JOBS_LOCK:
+                                RENDER_JOBS[jid] = res
                             write_status(None, 100, f'Completed {out_name}')
                             return res
                         raise ValueError(f'Unknown MCP tool: {tool_name}')
@@ -455,7 +473,7 @@ object ColabNotebookGenerator {
                         if authorization.strip() != expected:
                             raise HTTPException(status_code=401, detail='Invalid MCP Bearer Token')
                         payload = await request.json()
-                        resp = handle_jsonrpc(payload)
+                        resp = await asyncio.to_thread(handle_jsonrpc, payload)
                         return resp or {'ok': True}
 
                     def drive_relay_loop():
@@ -468,23 +486,28 @@ object ColabNotebookGenerator {
                                 write_status()
                                 last_hb = now
                             for req_file in sorted(glob.glob(os.path.join(inbox, 'req_*.json'))):
+                                job_id = os.path.basename(req_file).replace('req_', '').replace('.json', '')
                                 try:
                                     with open(req_file, 'r') as f:
                                         req_data = json.load(f)
-                                    job_id = req_data.get('jobId') or os.path.basename(req_file).replace('req_', '').replace('.json', '')
+                                    job_id = os.path.basename(str(req_data.get('jobId') or job_id))
                                     rpc = req_data.get('rpc', req_data)
                                     resp = handle_jsonrpc(rpc)
                                     out_path = os.path.join(outbox, f'resp_{job_id}.json')
                                     with open(out_path, 'w') as out_f:
                                         json.dump(resp, out_f, indent=2)
+                                        out_f.flush()
+                                        os.fsync(out_f.fileno())
                                 except Exception as ex:
-                                    out_path = os.path.join(outbox, os.path.basename(req_file).replace('req_', 'resp_'))
+                                    out_path = os.path.join(outbox, f'resp_{job_id}.json')
                                     with open(out_path, 'w') as out_f:
                                         json.dump({
                                             'jsonrpc': '2.0',
-                                            'id': job_id if 'job_id' in locals() else None,
+                                            'id': job_id,
                                             'error': {'code': -32000, 'message': str(ex)}
                                         }, out_f, indent=2)
+                                        out_f.flush()
+                                        os.fsync(out_f.fileno())
                                 finally:
                                     if os.path.exists(req_file):
                                         os.remove(req_file)

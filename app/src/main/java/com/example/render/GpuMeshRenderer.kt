@@ -493,12 +493,22 @@ class GpuMeshGlRenderer(
     private fun uploadPhotoAtlas(png: ByteArray): Int {
         val size = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(png, 0, png.size, size)
+        if (size.outWidth <= 0 || size.outHeight <= 0) return 0
         val maxSize = IntArray(1)
         GLES30.glGetIntegerv(GLES30.GL_MAX_TEXTURE_SIZE, maxSize, 0)
-        if (size.outWidth !in 1..minOf(3072, maxSize[0]) ||
-            size.outHeight !in 1..minOf(3072, maxSize[0])
-        ) return 0
-        val bitmap = BitmapFactory.decodeByteArray(png, 0, png.size) ?: return 0
+        val deviceMax = maxSize[0]
+        if (deviceMax <= 0) return 0
+        val targetMax = minOf(4096, deviceMax)
+        var sampleSize = 1
+        while ((size.outWidth / sampleSize) > targetMax || (size.outHeight / sampleSize) > targetMax) {
+            sampleSize *= 2
+        }
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        val bitmap = BitmapFactory.decodeByteArray(png, 0, png.size, decodeOpts) ?: return 0
+        if (bitmap.width > deviceMax || bitmap.height > deviceMax) {
+            bitmap.recycle()
+            return 0
+        }
         val texture = IntArray(1)
         GLES30.glGenTextures(1, texture, 0)
         try {

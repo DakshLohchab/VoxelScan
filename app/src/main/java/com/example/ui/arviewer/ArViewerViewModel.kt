@@ -211,10 +211,13 @@ class ArViewerViewModel(
                 current.copy(
                     detectObjectsEnabled = true,
                     semanticObjects = seededObjects,
-                    statusMessage = if (current.captureMode == CaptureMode.ARCORE_DEPTH) {
-                        "Live ML Kit tracking ON — tap Identify for desks, items & exit"
-                    } else {
-                        "Simulation objects enabled — select any item or Room Exit to wayfind"
+                    statusMessage = when (current.captureMode) {
+                        CaptureMode.ARCORE_DEPTH ->
+                            "Live ML Kit tracking ON — tap Identify for desks, items & exit"
+                        CaptureMode.CAMERAX_IMU_MVS ->
+                            "Camera + Gyro overlay ON — switch to ARCore or Demo to identify live objects"
+                        CaptureMode.SIMULATION_FALLBACK ->
+                            "Simulation objects enabled — select any item or Room Exit to wayfind"
                     }
                 )
             }
@@ -238,6 +241,16 @@ class ArViewerViewModel(
                 )
             }
             persistObjectsIfBound()
+            return
+        }
+        if (_uiState.value.captureMode == CaptureMode.CAMERAX_IMU_MVS) {
+            _uiState.update {
+                it.copy(
+                    isRunningDeepVision = false,
+                    errorMessage = null,
+                    statusMessage = "Deep Gemini Vision identify requires ARCore camera frames or Demo mode."
+                )
+            }
             return
         }
         if (_uiState.value.isRunningDeepVision) return

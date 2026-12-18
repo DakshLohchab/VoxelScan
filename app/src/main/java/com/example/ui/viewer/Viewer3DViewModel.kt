@@ -1,5 +1,6 @@
 package com.example.ui.viewer
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Log
 import androidx.lifecycle.ViewModel
@@ -74,6 +75,8 @@ class Viewer3DViewModel(
 
     private val _uiState = MutableStateFlow(Viewer3DUiState())
     val uiState: StateFlow<Viewer3DUiState> = _uiState.asStateFlow()
+
+    private var userToggledSemanticOverlays = false
 
     init {
         observeScanAndModel()
@@ -235,7 +238,11 @@ class Viewer3DViewModel(
                 _uiState.update { current ->
                     current.copy(
                         semanticObjects = objs,
-                        showSemanticOverlays = current.showSemanticOverlays || objs.isNotEmpty()
+                        showSemanticOverlays = if (userToggledSemanticOverlays) {
+                            current.showSemanticOverlays
+                        } else {
+                            current.showSemanticOverlays || objs.isNotEmpty()
+                        }
                     )
                 }
             }
@@ -269,6 +276,7 @@ class Viewer3DViewModel(
     }
 
     fun toggleSemanticOverlays() {
+        userToggledSemanticOverlays = true
         _uiState.update {
             it.copy(
                 showSemanticOverlays = !it.showSemanticOverlays,
@@ -278,6 +286,7 @@ class Viewer3DViewModel(
     }
 
     fun focusOnObject(objectId: String?) {
+        userToggledSemanticOverlays = true
         _uiState.update {
             it.copy(
                 focusedObjectId = if (it.focusedObjectId == objectId) null else objectId,
@@ -351,8 +360,9 @@ class Viewer3DViewModel(
 
         viewModelScope.launch {
             _uiState.update { it.copy(aiState = AiInspectorState.Loading) }
+            var bitmap: Bitmap? = null
             try {
-                val bitmap = withContext(Dispatchers.IO) {
+                bitmap = withContext(Dispatchers.IO) {
                     currentScan.thumbnailPath?.let(::File)
                         ?.takeIf(File::exists)
                         ?.let { BitmapFactory.decodeFile(it.absolutePath) }
@@ -367,7 +377,6 @@ class Viewer3DViewModel(
                         _uiState.update { it.copy(aiState = AiInspectorState.Streaming(partialText)) }
                     }
                 )
-                bitmap?.recycle()
 
                 if (finalResponse.isNotBlank()) {
                     _uiState.update { it.copy(aiState = AiInspectorState.Success(finalResponse)) }
@@ -393,6 +402,8 @@ class Viewer3DViewModel(
                         )
                     )
                 }
+            } finally {
+                bitmap?.recycle()
             }
         }
     }

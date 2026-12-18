@@ -50,7 +50,7 @@ interface CloudReconstructionService {
 
 class CloudReconstructionRepository(
     baseUrl: String = DEFAULT_STUB_BASE_URL,
-    private val useLocalStubInterceptor: Boolean = true
+    private val useLocalStubInterceptor: Boolean = (baseUrl == DEFAULT_STUB_BASE_URL)
 ) {
     private val moshi = Moshi.Builder()
         .addLast(KotlinJsonAdapterFactory())
@@ -64,9 +64,9 @@ class CloudReconstructionRepository(
         val payload = """
             {
               "jobId": "$jobId",
-              "status": "QUEUED_STUB",
-              "pipeline": "3DGS-Photogrammetry-v2",
-              "message": "Packaged poses.json & PLY seed via Retrofit stub. Configure CLOUD_RECONSTRUCTION_BASE_URL to connect your GPU server.",
+              "status": "DEMO_OFFLINE_STUB",
+              "pipeline": "3DGS-Photogrammetry (Demo/Offline)",
+              "message": "Demo/Offline mode: packaged poses.json & PLY seed locally without remote upload. Configure a real GPU server URL to process on your backend.",
               "estimatedMinutes": 4
             }
         """.trimIndent()
@@ -74,7 +74,7 @@ class CloudReconstructionRepository(
             .request(chain.request())
             .protocol(Protocol.HTTP_1_1)
             .code(202)
-            .message("Accepted (Stub)")
+            .message("Accepted (Demo/Offline Stub)")
             .body(payload.toResponseBody("application/json".toMediaType()))
             .build()
     }

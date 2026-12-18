@@ -126,6 +126,12 @@ class GoogleDriveRestClient(
                 mimeType = "application/x-ipynb+json",
                 content = notebookJson
             )
+            ensurePlaceholderFile(
+                accessToken = accessToken,
+                parentId = rootId,
+                fileName = "colab_worker_status.json",
+                mimeType = "application/json"
+            )
 
             ColabDriveWorkspace(
                 rootFolderId = rootId,
@@ -206,6 +212,30 @@ class GoogleDriveRestClient(
                 payloadBody = content.toRequestBody(mimeType.toMediaType())
             )
         }
+    }
+
+    fun ensurePlaceholderFile(
+        accessToken: String,
+        parentId: String,
+        fileName: String,
+        mimeType: String,
+        initialContent: String = ""
+    ): String {
+        val safeName = fileName.replace("'", "\\'")
+        val existingId = findFileIdByQuery(
+            accessToken,
+            "name = '$safeName' and '$parentId' in parents and trashed = false"
+        )
+        if (existingId != null) return existingId
+        val payload = initialContent.toByteArray(Charsets.UTF_8)
+            .toRequestBody(mimeType.toMediaType())
+        return uploadMultipart(
+            accessToken = accessToken,
+            parentId = parentId,
+            fileName = fileName,
+            mimeType = mimeType,
+            payloadBody = payload
+        )
     }
 
     fun uploadFile(

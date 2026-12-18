@@ -53,6 +53,7 @@ class VoxelPointCloudAccumulator(
     )
 
     private val lock = Any()
+    private val depthLock = Any()
     private val depthEstimator = MonocularMvsDepthEstimator()
     private val tsdfVolume = ScalableTsdfVolume(
         voxelSizeMeters = voxelSizeMeters,
@@ -80,7 +81,7 @@ class VoxelPointCloudAccumulator(
 
     fun poseCount(): Int = synchronized(lock) { poseHistory.size }
 
-    fun keyframeCount(): Int = synchronized(lock) { depthEstimator.keyframeCount() }
+    fun keyframeCount(): Int = synchronized(depthLock) { depthEstimator.keyframeCount() }
 
     fun photoCount(): Int = synchronized(lock) { roomPhotos.size }
 
@@ -149,7 +150,7 @@ class VoxelPointCloudAccumulator(
     }
 
     fun clear() = synchronized(lock) {
-        depthEstimator.clear()
+        synchronized(depthLock) { depthEstimator.clear() }
         tsdfVolume.clear()
         surfaceMeshGenerator.clear()
         poseHistory.clear()
@@ -268,8 +269,9 @@ class VoxelPointCloudAccumulator(
      * 4. Runs [SurfaceMeshGenerator.updateIncremental] and refreshes [liveMeshSnapshot] + coverage.
      */
     fun ingestCapturedArPacket(packet: CapturedArFramePacket): FrameIngestResult {
-        val refinedFrame = depthEstimator.processCapturedPacket(packet)
-            ?: return FrameIngestResult(
+        val refinedFrame = synchronized(depthLock) {
+            depthEstimator.processCapturedPacket(packet)
+        } ?: return FrameIngestResult(
                 depthSource = activeDepthSource,
                 meanLuma = packet.meanLuma,
                 meshChanged = false,
@@ -333,7 +335,9 @@ class VoxelPointCloudAccumulator(
         val (halfW, halfD, ceilH) = synchronized(lock) {
             Triple(calibratedHalfW, calibratedHalfD, calibratedCeilingH)
         }
-        val sgmFrame = depthEstimator.processCapturedPacket(packet)
+        val sgmFrame = synchronized(depthLock) {
+            depthEstimator.processCapturedPacket(packet)
+        }
         val priorFrame = CameraXImuTracker.buildImuStructuralDepthFrame(
             packet = packet,
             roomHalfWidthMeters = halfW,

@@ -67,6 +67,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -233,6 +234,8 @@ fun Viewer3DScreen(
         // 1. Hardware-Accelerated OpenGL ES 3.0 3D GPU Mesh Viewport (Zero dropped triangles!)
         if (!state.gpuMesh.isEmpty) {
             val gpuMesh = state.gpuMesh
+            val latestRig by rememberUpdatedState(rig)
+            val latestMesh by rememberUpdatedState(gpuMesh)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -258,15 +261,15 @@ fun Viewer3DScreen(
                             }
                         }
                     }
-                    .pointerInput(state.isMeasureMode, rig, state.cameraMode, gpuMesh.version) {
+                    .pointerInput(state.isMeasureMode, state.cameraMode) {
                         detectTapGestures { tapOffset ->
                             if (state.isMeasureMode) {
                                 val picked = MeshRayPicker.pickSurfacePoint(
                                     tap = tapOffset,
                                     viewportWidth = viewportSize.width.toFloat(),
                                     viewportHeight = viewportSize.height.toFloat(),
-                                    mesh = gpuMesh,
-                                    rig = rig,
+                                    mesh = latestMesh,
+                                    rig = latestRig,
                                     cameraMode = state.cameraMode
                                 )
                                 if (picked != null) {
@@ -1121,15 +1124,6 @@ private fun OpenGlStudioMeshViewport(
             ).also { view ->
                 glViewRef = view
             }
-        },
-        update = {
-            renderer.updateMesh(mesh)
-            renderer.updateStudioState(
-                rig = rig,
-                camMode = cameraMode,
-                mode = renderMode,
-                photoShading = photoShadingEnabled
-            )
         }
     )
 }

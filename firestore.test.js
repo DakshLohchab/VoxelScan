@@ -188,6 +188,20 @@ test("Authenticated owner: create, list, get, partial updates, and delete on sca
   await assertSucceeds(scanRef.delete());
 });
 
+test("Authenticated owner: CAMERAX_IMU_MVS scans are accepted by rules", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const scanRef = aliceDb
+    .collection("users")
+    .doc(ALICE_UID)
+    .collection("scans")
+    .doc("scan_camerax_01");
+
+  await assertSucceeds(
+    scanRef.set(validScanPayload(ALICE_UID, { captureMode: "CAMERAX_IMU_MVS" }))
+  );
+  await assertSucceeds(scanRef.get());
+});
+
 test("Cross-user isolation: Bob cannot read, list, update, or delete Alice's scans", async () => {
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     await ctx

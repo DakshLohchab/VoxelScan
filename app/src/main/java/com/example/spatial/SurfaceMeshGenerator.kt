@@ -43,25 +43,27 @@ class SurfaceMeshGenerator(
         val triangleCount: Int get() = edgeKeys.size / 3
     }
 
+    private class CubeScratch {
+        val cornerTsdf = FloatArray(8)
+        val cornerR = FloatArray(8)
+        val cornerG = FloatArray(8)
+        val cornerB = FloatArray(8)
+        val edgeVertPosRgb = FloatArray(12 * 6)
+        val edgeKeys = LongArray(12)
+    }
+
+    private val stateLock = Any()
     private val cubeChunks = HashMap<Long, CubeChunk>(8_192)
     private var totalLiveTriangles = 0
     private var meshVersion = 0L
 
-    // Reusable zero-GC scratch arrays for Marching Cubes cube evaluation
-    private val cornerTsdf = FloatArray(8)
-    private val cornerR = FloatArray(8)
-    private val cornerG = FloatArray(8)
-    private val cornerB = FloatArray(8)
-    private val edgeVertPosRgb = FloatArray(12 * 6)
-    private val edgeKeysScratch = LongArray(12)
+    fun liveTriangleCount(): Int = synchronized(stateLock) { totalLiveTriangles }
 
-    fun liveTriangleCount(): Int = totalLiveTriangles
+    fun activeCubeCount(): Int = synchronized(stateLock) { cubeChunks.size }
 
-    fun activeCubeCount(): Int = cubeChunks.size
+    fun version(): Long = synchronized(stateLock) { meshVersion }
 
-    fun version(): Long = meshVersion
-
-    fun clear() {
+    fun clear() = synchronized(stateLock) {
         cubeChunks.clear()
         totalLiveTriangles = 0
         meshVersion++
@@ -78,11 +80,12 @@ class SurfaceMeshGenerator(
     fun updateIncremental(
         volume: ScalableTsdfVolume,
         minCornerWeight: Float = defaultConfig.minCornerWeight
-    ): Boolean {
+    ): Boolean = synchronized(stateLock) {
         val dirty = volume.drainDirtyCubes()
         if (dirty.isEmpty()) return false
 
         val voxelSize = volume.voxelSizeMeters
+        val scratch = CubeScratch()
         var changed = false
 
         for (cubeKey in dirty) {
@@ -97,7 +100,8 @@ class SurfaceMeshGenerator(
                 cy = cy,
                 cz = cz,
                 voxelSize = voxelSize,
-                minCornerWeight = minCornerWeight
+                minCornerWeight = minCornerWeight,
+                scratch = scratch
             )
 
             if (newChunk == null) {
@@ -129,10 +133,16 @@ class SurfaceMeshGenerator(
      * Welds currently cached incremental cube chunks into a fast [GpuMeshSnapshot] for live AR preview.
      */
     fun buildLivePreviewMesh(): GpuMeshSnapshot {
-        if (cubeChunks.isEmpty() || totalLiveTriangles <= 0) return GpuMeshSnapshot.EMPTY
+        val chunksSnapshot: List<CubeChunk>
+        val estTris: Int
+        synchronized(stateLock) {
+            if (cubeChunks.isEmpty() || totalLiveTriangles <= 0) return GpuMeshSnapshot.EMPTY
+            chunksSnapshot = cubeChunks.values.toList()
+            estTris = totalLiveTriangles
+        }
         return weldChunksToSnapshot(
-            chunks = cubeChunks.values,
-            estimatedTriangles = totalLiveTriangles,
+            chunks = chunksSnapshot,
+            estimatedTriangles = estTris,
             minIslandTriangles = 0,
             smoothIterations = 0,
             sharpEdgeCosThreshold = defaultConfig.sharpEdgeCosThreshold
@@ -182,6 +192,7 @@ class SurfaceMeshGenerator(
         if (allCubes.isEmpty()) return GpuMeshSnapshot.EMPTY
 
         val voxelSize = workVolume.voxelSizeMeters
+        val scratch = CubeScratch()
         val extractedChunks = ArrayList<CubeChunk>(min(allCubes.size, config.maxActiveCubes))
         var triTotal = 0
 
@@ -196,7 +207,8 @@ class SurfaceMeshGenerator(
                 cy = cy,
                 cz = cz,
                 voxelSize = voxelSize,
-                minCornerWeight = config.minCornerWeight
+                minCornerWeight = config.minCornerWeight,
+                scratch = scratch
             )
             if (chunk != null) {
                 extractedChunks.add(chunk)
@@ -209,7 +221,7 @@ class SurfaceMeshGenerator(
         // Stage 4, 5 & 6: Canonical Edge Welding + Floating-Island Noise Filter +
         // Feature-Aware Edge-Preserving Taubin Smoothing + Smooth Area-Weighted Normals
         onProgress?.invoke("Removing floating noise & polishing edges…")
-        meshVersion++
+        synchronized(stateLock) { meshVersion++ }
         return weldChunksToSnapshot(
             chunks = extractedChunks,
             estimatedTriangles = triTotal,
@@ -633,8 +645,16 @@ class SurfaceMeshGenerator(
         cy: Int,
         cz: Int,
         voxelSize: Float,
-        minCornerWeight: Float
+        minCornerWeight: Float,
+        scratch: CubeScratch
     ): CubeChunk? {
+        val cornerTsdf = scratch.cornerTsdf
+        val cornerR = scratch.cornerR
+        val cornerG = scratch.cornerG
+        val cornerB = scratch.cornerB
+        val edgeVertPosRgb = scratch.edgeVertPosRgb
+        val edgeKeysScratch = scratch.edgeKeys
+
         var cubeIndex = 0
         for (c in 0 until 8) {
             val vx = cx + MarchingCubesTables.CORNER_DX[c]

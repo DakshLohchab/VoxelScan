@@ -132,6 +132,9 @@ private fun AuthenticatedVoxelScanNavHost(
             userEmail = userEmail
         )
     }
+    DisposableEffect(colabMcpManager) {
+        onDispose { colabMcpManager.close() }
+    }
 
     NavHost(
         navController = navController,

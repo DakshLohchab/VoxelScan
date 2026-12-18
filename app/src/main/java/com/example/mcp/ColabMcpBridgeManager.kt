@@ -12,6 +12,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -244,14 +245,19 @@ class ColabMcpBridgeManager(
                     }
                     val parsed = statusJson?.let(mcpClient::parseWorkerStatusJson)
                     if (parsed != null) {
-                        _connectionState.update {
-                            it.copy(
+                        val validDiscoveredUrl = parsed.discoveredTunnelUrl
+                            ?.takeIf { ColabMcpBridgeClient.isValidPublicHttpsEndpoint(it) }
+                        _connectionState.update { cur ->
+                            val resolvedTunnel = if (cur.tunnelUrl.isBlank() && validDiscoveredUrl != null) {
+                                validDiscoveredUrl
+                            } else {
+                                cur.tunnelUrl
+                            }
+                            val adopted = cur.tunnelUrl.isBlank() && validDiscoveredUrl != null
+                            cur.copy(
                                 workerStatus = parsed,
-                                tunnelUrl = if (it.tunnelUrl.isBlank() && !parsed.discoveredTunnelUrl.isNullOrBlank()) {
-                                    parsed.discoveredTunnelUrl
-                                } else {
-                                    it.tunnelUrl
-                                },
+                                tunnelUrl = resolvedTunnel,
+                                tunnelEndpointValid = if (adopted) true else cur.tunnelEndpointValid,
                                 lastError = null
                             )
                         }
@@ -355,6 +361,24 @@ class ColabMcpBridgeManager(
                 )
                 appendRpcLog("OUT", transport, "tools/call (${preset.toolName})", "job=$jobId, asset=$assetFileName")
 
+                // Pre-create Drive output files from Android so Colab's in-place writes remain readable under drive.file scope
+                withContext(Dispatchers.IO) {
+                    driveClient.ensurePlaceholderFile(
+                        accessToken = token,
+                        parentId = ws.rendersFolderId,
+                        fileName = "${jobId}_render.mp4",
+                        mimeType = "video/mp4"
+                    )
+                    if (transport == McpTransportMode.DRIVE_RELAY) {
+                        driveClient.ensurePlaceholderFile(
+                            accessToken = token,
+                            parentId = ws.outboxFolderId,
+                            fileName = "resp_${jobId}.json",
+                            mimeType = "application/json"
+                        )
+                    }
+                }
+
                 val outputFileName: String
                 val usedGpuName: String
 
@@ -451,6 +475,12 @@ class ColabMcpBridgeManager(
         }
     }
 
+    fun close() {
+        activeRenderJob?.cancel()
+        activeRenderJob = null
+        scope.cancel()
+    }
+
     private suspend fun pollDriveOutboxForResponse(
         token: String,
         ws: ColabDriveWorkspace,
@@ -463,7 +493,7 @@ class ColabMcpBridgeManager(
             val respText = withContext(Dispatchers.IO) {
                 driveClient.readFileTextByName(token, ws.outboxFolderId, outboxName)
             }
-            if (!respText.isNullOrBlank()) return respText
+            if (!respText.isNullOrBlank() && respText.trimStart().startsWith("{")) return respText
 
             val statusRaw = withContext(Dispatchers.IO) {
                 driveClient.readFileTextByName(token, ws.rootFolderId, "colab_worker_status.json")
@@ -512,6 +542,7 @@ class ColabMcpBridgeManager(
         val chosenAsset: File
         val mime: String
         val remoteName: String
+        var createdTempGlb: File? = null
 
         if (glbFile != null) {
             chosenAsset = glbFile
@@ -524,6 +555,7 @@ class ColabMcpBridgeManager(
         } else if (gpuMesh != null && !gpuMesh.isEmpty) {
             val tmpGlb = File(scansDir, "${jobId}_temp.glb")
             MeshExporters.writeGlb(tmpGlb, gpuMesh)
+            createdTempGlb = tmpGlb
             chosenAsset = tmpGlb
             mime = "model/gltf-binary"
             remoteName = "${jobId}_model.glb"
@@ -531,13 +563,17 @@ class ColabMcpBridgeManager(
             throw IllegalStateException("Select a 3D scan or room video before sending to Colab GPU.")
         }
 
-        driveClient.uploadFile(
-            accessToken = token,
-            parentId = ws.assetsFolderId,
-            fileName = remoteName,
-            mimeType = mime,
-            file = chosenAsset
-        )
+        try {
+            driveClient.uploadFile(
+                accessToken = token,
+                parentId = ws.assetsFolderId,
+                fileName = remoteName,
+                mimeType = mime,
+                file = chosenAsset
+            )
+        } finally {
+            createdTempGlb?.takeIf(File::exists)?.delete()
+        }
 
         val posesFile = scan?.posesJsonPath?.let(::File)?.takeIf { it.isFile && it.length() > 0L }
         var posesRemote: String? = null

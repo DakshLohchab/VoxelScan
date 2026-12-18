@@ -225,4 +225,9 @@ class ColabMcpBridgeClient(
         val msg = err.optString("message", "Unknown MCP error")
         throw IOException("MCP RPC Error ($code): $msg")
     }
+
+    companion object {
+        fun isValidPublicHttpsEndpoint(rawUrl: String): Boolean =
+            McpEndpointValidator.validateHttpsMcpUrl(rawUrl).isSuccess
+    }
 }

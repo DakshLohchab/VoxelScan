@@ -376,14 +376,22 @@ class ScanRepository(
             val existing = scanDao.getScanById(scanId, uid)
             scanDao.deleteScanById(scanId, uid)
 
-            // Clean up local .ply, poses.json, and thumbnail files
+            // Clean up local .ply, .glb, .obj, poses.json, and thumbnail files
             existing?.plyFilePath?.let { File(it).takeIf(File::exists)?.delete() }
             existing?.glbFilePath?.let { File(it).takeIf(File::exists)?.delete() }
+            File(getScansDirectory(), "$scanId.obj").takeIf(File::exists)?.delete()
             existing?.posesJsonPath?.let { File(it).takeIf(File::exists)?.delete() }
             existing?.thumbnailPath?.let { File(it).takeIf(File::exists)?.delete() }
 
             val docRef = db.collection("users").document(uid).collection("scans").document(scanId)
             docPath = docRef.path
+            val subDocs = docRef.collection("measurements").get().await().documents +
+                docRef.collection("objects").get().await().documents
+            for (chunk in subDocs.chunked(400)) {
+                val batch = db.batch()
+                chunk.forEach { batch.delete(it.reference) }
+                batch.commit().await()
+            }
             docRef.delete().await()
             Result.success(Unit)
         } catch (e: CancellationException) {

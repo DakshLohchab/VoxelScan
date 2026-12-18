@@ -969,9 +969,12 @@ private fun ArFallbackCameraPreview() {
     val lifecycleOwner = LocalLifecycleOwner.current
     val context = LocalContext.current
     var boundProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    val isDisposed = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
 
     DisposableEffect(Unit) {
+        isDisposed.set(false)
         onDispose {
+            isDisposed.set(true)
             try {
                 boundProvider?.unbindAll()
             } catch (_: Throwable) {
@@ -990,6 +993,10 @@ private fun ArFallbackCameraPreview() {
             future.addListener({
                 try {
                     val provider = future.get()
+                    if (isDisposed.get()) {
+                        provider.unbindAll()
+                        return@addListener
+                    }
                     boundProvider = provider
                     val preview = Preview.Builder().build().also {
                         it.surfaceProvider = previewView.surfaceProvider

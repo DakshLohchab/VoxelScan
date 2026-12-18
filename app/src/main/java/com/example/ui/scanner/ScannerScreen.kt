@@ -461,8 +461,15 @@ fun ScannerScreen(
                 FilterChip(
                     selected = isDemo,
                     onClick = {
-                        if (isDemo) viewModel.switchToCameraXRealScanner()
-                        else viewModel.switchToExplicitDemoRoom()
+                        if (isDemo) {
+                            if (ArCoreAvailabilityHelper.isArCoreLikelySupported(context)) {
+                                viewModel.retryArSession()
+                            } else {
+                                viewModel.switchToCameraXRealScanner()
+                            }
+                        } else {
+                            viewModel.switchToExplicitDemoRoom()
+                        }
                     },
                     label = {
                         Text(
@@ -1165,15 +1172,6 @@ private fun LiveGpuMeshArOverlay(
             ).also { view ->
                 glViewRef = view
             }
-        },
-        update = {
-            renderer.updateMesh(mesh)
-            renderer.updateArOverlayState(
-                viewMatrix = viewMatrix,
-                projMatrix = projMatrix,
-                overlayMode = overlayMode,
-                fallbackSweepAngleRad = fallbackSweepAngleRad
-            )
         }
     )
 }
@@ -1215,6 +1213,7 @@ private fun CameraXImuLiveViewport(
     val tracker = remember(context) { CameraXImuTracker(context) }
     val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
     var boundProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    val isDisposed = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
 
     LaunchedEffect(calibratedWidthMeters, calibratedDepthMeters, calibratedHeightMeters) {
         tracker.calibrateRoomDimensions(
@@ -1225,8 +1224,10 @@ private fun CameraXImuLiveViewport(
     }
 
     DisposableEffect(tracker) {
+        isDisposed.set(false)
         tracker.start()
         onDispose {
+            isDisposed.set(true)
             tracker.stop()
             try {
                 boundProvider?.unbindAll()
@@ -1252,6 +1253,10 @@ private fun CameraXImuLiveViewport(
             cameraProviderFuture.addListener({
                 try {
                     val provider = cameraProviderFuture.get()
+                    if (isDisposed.get()) {
+                        provider.unbindAll()
+                        return@addListener
+                    }
                     boundProvider = provider
                     val preview = Preview.Builder().build().also {
                         it.surfaceProvider = previewView.surfaceProvider

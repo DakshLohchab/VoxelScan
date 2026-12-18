@@ -178,11 +178,12 @@ class CameraXImuTracker(
 
         // Convert Android ENU world basis (X=East, Y=North, Z=Up) into OpenGL/ARCore world basis
         // (X_gl = X_enu, Y_gl = Z_enu, Z_gl = -Y_enu).
+        // SensorManager.getRotationMatrixFromVector writes a row-major 4x4 matrix (enuRot[r * 4 + c]).
         val glRaw = FloatArray(16)
         for (col in 0 until 3) {
-            val ex = enuRot[col * 4 + 0]
-            val ey = enuRot[col * 4 + 1]
-            val ez = enuRot[col * 4 + 2]
+            val ex = enuRot[0 * 4 + col]
+            val ey = enuRot[1 * 4 + col]
+            val ez = enuRot[2 * 4 + col]
             glRaw[col * 4 + 0] = ex
             glRaw[col * 4 + 1] = ez
             glRaw[col * 4 + 2] = -ey

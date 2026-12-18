@@ -69,6 +69,9 @@ class ColabMcpBridgeTest {
         assertTrue(fullSource.contains("tools/list"))
         assertTrue(fullSource.contains("tools/call"))
         assertTrue(fullSource.contains("os.path.basename"))
+        assertTrue(fullSource.contains("GPU_RENDER_LOCK = threading.Lock()"))
+        assertTrue(fullSource.contains("asyncio.to_thread(handle_jsonrpc, payload)"))
+        assertFalse(fullSource.contains("os.replace(tmp, STATUS_FILE)"))
     }
 
     @Test
@@ -140,6 +143,7 @@ class ColabMcpBridgeTest {
         assertTrue(online!!.isOnline)
         assertEquals("NVIDIA T4", online.gpuName)
         assertEquals("https://demo-colab.trycloudflare.com/mcp", online.discoveredTunnelUrl)
+        assertTrue(ColabMcpBridgeClient.isValidPublicHttpsEndpoint(online.discoveredTunnelUrl!!))
 
         val staleInsecureRaw = """
             {
@@ -153,5 +157,6 @@ class ColabMcpBridgeTest {
         assertNotNull(stale)
         assertFalse(stale!!.isOnline)
         assertNull(stale.discoveredTunnelUrl)
+        assertFalse(ColabMcpBridgeClient.isValidPublicHttpsEndpoint("http://127.0.0.1:8765/mcp"))
     }
 }

@@ -53,7 +53,7 @@ service cloud.firestore {
              data.heightMeters <= 500 &&
              data.captureMode is string &&
              data.captureMode.size() <= 32 &&
-             data.captureMode in ['ARCORE_DEPTH', 'SIMULATION_FALLBACK'] &&
+             data.captureMode in ['ARCORE_DEPTH', 'CAMERAX_IMU_MVS', 'SIMULATION_FALLBACK'] &&
              (!('aiSummary' in data) || data.aiSummary == null || (data.aiSummary is string && data.aiSummary.size() <= 4000)) &&
              data.createdAt is timestamp &&
              data.createdAt <= request.time &&

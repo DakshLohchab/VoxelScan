@@ -117,14 +117,17 @@ class RoomIntelligenceEngine {
             }
         }
 
+        val attachedPhotos = photos.filter { !it.isRecycled }.take(5)
+        if (attachedPhotos.isEmpty()) {
+            return Result.failure(IllegalStateException("Capture at least one valid room photo before running AI Check."))
+        }
+
         val prompt = content {
-            photos.take(5).forEach { bmp ->
-                if (!bmp.isRecycled) image(bmp)
-            }
+            attachedPhotos.forEach { bmp -> image(bmp) }
             text(
                 """
                 You are an honest 3D photogrammetry & spatial reconstruction auditor for an Android room scanner.
-                Inspect these ${photos.size} real multi-angle photos captured during a live room scan alongside the sensor telemetry below.
+                Inspect these ${attachedPhotos.size} real multi-angle photos captured during a live room scan alongside the sensor telemetry below.
 
                 Live Telemetry:
                 - Captured Photos: $photoCount (across ${coverage.photoSectorsCovered}/8 horizontal 45-degree sectors)
@@ -168,7 +171,11 @@ class RoomIntelligenceEngine {
     }
 
     private fun parseAuditJson(jsonText: String): GeminiRoomAudit {
-        val root = JSONObject(jsonText)
+        val cleaned = jsonText.trim()
+            .replace(Regex("^```(?:json|JSON)?\\s*"), "")
+            .replace(Regex("\\s*```$"), "")
+            .trim()
+        val root = JSONObject(cleaned)
         val missingArr = root.optJSONArray("missingAreas")
         val missing = buildList {
             if (missingArr != null) {
