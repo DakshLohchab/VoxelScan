@@ -195,6 +195,32 @@ fun ArViewerScreen(
         }
     }
 
+    // When running in CameraX + Gyro AR mode (no Play Services for AR), drive live orientation from IMU
+    DisposableEffect(state.captureMode) {
+        if (state.captureMode != CaptureMode.CAMERAX_IMU_MVS) {
+            onDispose { }
+        } else {
+            val tracker = com.example.spatial.CameraXImuTracker(context)
+            tracker.start()
+            val handler = android.os.Handler(android.os.Looper.getMainLooper())
+            val ticker = object : Runnable {
+                override fun run() {
+                    val pose = tracker.snapshotPose(
+                        viewportWidth = viewportSize.width.coerceAtLeast(1),
+                        viewportHeight = viewportSize.height.coerceAtLeast(1)
+                    )
+                    viewModel.onImuPoseUpdate(pose)
+                    handler.postDelayed(this, 33L)
+                }
+            }
+            handler.post(ticker)
+            onDispose {
+                handler.removeCallbacks(ticker)
+                tracker.stop()
+            }
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()

@@ -1,6 +1,7 @@
 package com.example.spatial
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -376,6 +377,24 @@ object MeshExporters {
             val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
             val path = Path()
 
+            // Decode baked RoomPhotoBaker texture atlas if available so library thumbnails show real photo colors
+            val photoTex = mesh.photoTexture?.takeIf { it.cornerUv.size == mesh.indices.size * 2 }
+            val atlasBmp = photoTex?.let {
+                try {
+                    BitmapFactory.decodeByteArray(it.png, 0, it.png.size)
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+            val atlasW = atlasBmp?.width ?: 0
+            val atlasH = atlasBmp?.height ?: 0
+            val atlasPixels = if (atlasBmp != null && atlasW > 0 && atlasH > 0) {
+                IntArray(atlasW * atlasH).also {
+                    atlasBmp.getPixels(it, 0, atlasW, 0, 0, atlasW, atlasH)
+                }
+            } else null
+            atlasBmp?.recycle()
+
             for (ti in order) {
                 val b = ti * 3
                 val i0 = mesh.indices[b]
@@ -389,11 +408,27 @@ object MeshExporters {
                 val ny = (mesh.normals[o0 + 1] + mesh.normals[o1 + 1] + mesh.normals[o2 + 1]) * 0.333f
                 val nz = (mesh.normals[o0 + 2] + mesh.normals[o1 + 2] + mesh.normals[o2 + 2]) * 0.333f
                 val ndl = abs(nx * lightDir.x + ny * lightDir.y + nz * lightDir.z)
-                val shade = (0.38f + 0.62f * ndl).coerceIn(0.32f, 1.0f)
 
-                val r = ((mesh.colors[o0] + mesh.colors[o1] + mesh.colors[o2]) * (255f / 3f) * shade).toInt().coerceIn(0, 255)
-                val g = ((mesh.colors[o0 + 1] + mesh.colors[o1 + 1] + mesh.colors[o2 + 1]) * (255f / 3f) * shade).toInt().coerceIn(0, 255)
-                val bl = ((mesh.colors[o0 + 2] + mesh.colors[o1 + 2] + mesh.colors[o2 + 2]) * (255f / 3f) * shade).toInt().coerceIn(0, 255)
+                val r: Int
+                val g: Int
+                val bl: Int
+                if (atlasPixels != null && photoTex != null) {
+                    val uvOff = b * 2
+                    val u = (photoTex.cornerUv[uvOff] + photoTex.cornerUv[uvOff + 2] + photoTex.cornerUv[uvOff + 4]) / 3f
+                    val v = (photoTex.cornerUv[uvOff + 1] + photoTex.cornerUv[uvOff + 3] + photoTex.cornerUv[uvOff + 5]) / 3f
+                    val tx = (u * (atlasW - 1)).toInt().coerceIn(0, atlasW - 1)
+                    val ty = (v * (atlasH - 1)).toInt().coerceIn(0, atlasH - 1)
+                    val px = atlasPixels[ty * atlasW + tx]
+                    val softShade = (0.68f + 0.32f * ndl).coerceIn(0.62f, 1.0f)
+                    r = (((px ushr 16) and 0xFF) * softShade).toInt().coerceIn(0, 255)
+                    g = (((px ushr 8) and 0xFF) * softShade).toInt().coerceIn(0, 255)
+                    bl = ((px and 0xFF) * softShade).toInt().coerceIn(0, 255)
+                } else {
+                    val shade = (0.38f + 0.62f * ndl).coerceIn(0.32f, 1.0f)
+                    r = ((mesh.colors[o0] + mesh.colors[o1] + mesh.colors[o2]) * (255f / 3f) * shade).toInt().coerceIn(0, 255)
+                    g = ((mesh.colors[o0 + 1] + mesh.colors[o1 + 1] + mesh.colors[o2 + 1]) * (255f / 3f) * shade).toInt().coerceIn(0, 255)
+                    bl = ((mesh.colors[o0 + 2] + mesh.colors[o1 + 2] + mesh.colors[o2 + 2]) * (255f / 3f) * shade).toInt().coerceIn(0, 255)
+                }
 
                 fillPaint.color = Color.rgb(r, g, bl)
                 path.reset()

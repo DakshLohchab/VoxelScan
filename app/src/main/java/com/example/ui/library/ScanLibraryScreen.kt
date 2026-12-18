@@ -37,11 +37,14 @@ import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.MovieCreation
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.ViewInAr
 import androidx.compose.material.icons.outlined.CenterFocusStrong
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -86,7 +89,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.local.ScanEntity
+import com.example.mcp.ColabMcpBridgeManager
 import com.example.spatial.CaptureMode
+import com.example.ui.mcp.ColabMcpBridgeSheet
 import com.google.ar.core.ArCoreApk
 import java.io.File
 import java.text.NumberFormat
@@ -99,6 +104,7 @@ import java.util.Locale
 fun ScanLibraryScreen(
     viewModel: ScanLibraryViewModel,
     userEmail: String?,
+    colabMcpManager: ColabMcpBridgeManager? = null,
     onStartNewScan: (arCoreSupported: Boolean) -> Unit,
     onOpenLiveAr: (arCoreSupported: Boolean) -> Unit,
     onOpenViewer: (scanId: String) -> Unit,
@@ -113,6 +119,8 @@ fun ScanLibraryScreen(
     var renameDraft by remember { mutableStateOf("") }
     var deleteTarget by remember { mutableStateOf<ScanEntity?>(null) }
     var pendingLiveArLaunch by remember { mutableStateOf(false) }
+    var showColabBridgeSheet by remember { mutableStateOf(false) }
+    var colabTargetScan by remember { mutableStateOf<ScanEntity?>(null) }
 
     val checkArCoreAndLaunch: () -> Unit = {
         val arSupported = isArCoreDepthCapable(context)
@@ -229,6 +237,21 @@ fun ScanLibraryScreen(
                             )
                         }
                     }
+                    if (colabMcpManager != null) {
+                        IconButton(
+                            onClick = {
+                                colabTargetScan = state.scans.firstOrNull()
+                                showColabBridgeSheet = true
+                            },
+                            modifier = Modifier.testTag("open_colab_bridge_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Memory,
+                                contentDescription = stringResource(R.string.colab_mcp_title),
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = { showSearchBar = !showSearchBar },
                         modifier = Modifier.testTag("toggle_search_button")
@@ -307,11 +330,17 @@ fun ScanLibraryScreen(
                 )
             }
 
-            // Telemetry summary header strip
+            // Telemetry summary header strip + Colab GPU quick launcher
             LibraryTelemetryHeader(
                 scanCount = state.scans.size,
                 totalPoints = state.scans.sumOf { it.pointCount.toLong() },
-                isSyncing = state.isSyncingCloud
+                isSyncing = state.isSyncingCloud,
+                onOpenColabBridge = if (colabMcpManager != null) {
+                    {
+                        colabTargetScan = state.scans.firstOrNull()
+                        showColabBridgeSheet = true
+                    }
+                } else null
             )
 
             if (state.scans.isEmpty()) {
@@ -341,6 +370,12 @@ fun ScanLibraryScreen(
                             isUploading = state.uploadingScanId == scan.id,
                             onOpen = { onOpenViewer(scan.id) },
                             onSharePly = { shareScanFile(context, scan) },
+                            onRenderColabVideo = if (colabMcpManager != null) {
+                                {
+                                    colabTargetScan = scan
+                                    showColabBridgeSheet = true
+                                }
+                            } else null,
                             onUploadCloud = { viewModel.uploadToGaussianSplatCloud(scan) },
                             onRename = {
                                 renameTarget = scan
@@ -419,13 +454,22 @@ fun ScanLibraryScreen(
             }
         )
     }
+
+    if (showColabBridgeSheet && colabMcpManager != null) {
+        ColabMcpBridgeSheet(
+            bridgeManager = colabMcpManager,
+            targetScan = colabTargetScan,
+            onDismiss = { showColabBridgeSheet = false }
+        )
+    }
 }
 
 @Composable
 private fun LibraryTelemetryHeader(
     scanCount: Int,
     totalPoints: Long,
-    isSyncing: Boolean
+    isSyncing: Boolean,
+    onOpenColabBridge: (() -> Unit)? = null
 ) {
     val numberFmt = remember { NumberFormat.getIntegerInstance(Locale.US) }
     Surface(
@@ -471,8 +515,37 @@ private fun LibraryTelemetryHeader(
             }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                if (onOpenColabBridge != null) {
+                    Surface(
+                        onClick = onOpenColabBridge,
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("library_colab_gpu_pill")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.MovieCreation,
+                                contentDescription = stringResource(R.string.colab_mcp_title),
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.colab_gpu_cta),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
                 if (isSyncing) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(14.dp),
@@ -492,7 +565,7 @@ private fun LibraryTelemetryHeader(
                         modifier = Modifier.size(16.dp)
                     )
                     Text(
-                        text = "CLOUD SYNCED",
+                        text = "SYNCED",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.secondary
                     )
@@ -508,6 +581,7 @@ private fun ScanCard(
     isUploading: Boolean,
     onOpen: () -> Unit,
     onSharePly: () -> Unit,
+    onRenderColabVideo: (() -> Unit)? = null,
     onUploadCloud: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit
@@ -565,24 +639,23 @@ private fun ScanCard(
                 )
 
                 // Top-left capture mode pill
+                val modeBadge = when (scan.captureMode) {
+                    CaptureMode.ARCORE_DEPTH.name -> "ARCORE" to MaterialTheme.colorScheme.secondary
+                    CaptureMode.CAMERAX_IMU_MVS.name -> "CAMERA" to MaterialTheme.colorScheme.primary
+                    else -> "DEMO" to MaterialTheme.colorScheme.tertiary
+                }
                 Surface(
-                    color = MaterialTheme.colorScheme.background.copy(alpha = 0.8f),
+                    color = MaterialTheme.colorScheme.background.copy(alpha = 0.82f),
                     shape = CircleShape,
-                    border = BorderStroke(
-                        1.dp,
-                        if (scan.captureMode == CaptureMode.ARCORE_DEPTH.name)
-                            MaterialTheme.colorScheme.secondary.copy(alpha = 0.7f)
-                        else MaterialTheme.colorScheme.tertiary.copy(alpha = 0.7f)
-                    ),
+                    border = BorderStroke(1.dp, modeBadge.second.copy(alpha = 0.7f)),
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(8.dp)
                 ) {
                     Text(
-                        text = if (scan.captureMode == CaptureMode.ARCORE_DEPTH.name) "ARCORE" else "SIM",
+                        text = modeBadge.first,
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (scan.captureMode == CaptureMode.ARCORE_DEPTH.name)
-                            MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary,
+                        color = modeBadge.second,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                     )
                 }
@@ -617,6 +690,16 @@ private fun ScanCard(
                                 onSharePly()
                             }
                         )
+                        if (onRenderColabVideo != null) {
+                            DropdownMenuItem(
+                                text = { Text("Render GPU Video (Colab)") },
+                                leadingIcon = { Icon(Icons.Filled.MovieCreation, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onRenderColabVideo()
+                                }
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.cloud_upload_label)) },
                             leadingIcon = { Icon(Icons.Filled.CloudUpload, contentDescription = null) },

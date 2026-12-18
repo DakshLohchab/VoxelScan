@@ -51,6 +51,7 @@ data class Viewer3DUiState(
     val model: ReconstructedModel? = null,
     val gpuMesh: GpuMeshSnapshot = GpuMeshSnapshot.EMPTY,
     val renderMode: RenderMode = RenderMode.SHADED_SURFACE,
+    val photoShadingEnabled: Boolean = true,
     val cameraMode: CameraControlMode = CameraControlMode.ORBIT,
     val isMeasureMode: Boolean = false,
     val pendingMeasureStart: Vec3? = null,
@@ -136,6 +137,7 @@ class Viewer3DViewModel(
                         isLoadingModel = false,
                         model = parsed,
                         gpuMesh = gpuMesh,
+                        renderMode = if (gpuMesh.photoTexture != null) RenderMode.PHOTO_TEXTURED else RenderMode.SHADED_SURFACE,
                         errorMessage = if (parsed.points.isEmpty()) {
                             "Local .ply file not present on this device (cloud metadata only)."
                         } else null
@@ -256,6 +258,10 @@ class Viewer3DViewModel(
 
     fun setRenderMode(mode: RenderMode) {
         _uiState.update { it.copy(renderMode = mode) }
+    }
+
+    fun togglePhotoShading() {
+        _uiState.update { it.copy(photoShadingEnabled = !it.photoShadingEnabled) }
     }
 
     fun setCameraMode(mode: CameraControlMode) {

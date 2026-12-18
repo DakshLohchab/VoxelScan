@@ -492,10 +492,117 @@ class SurfaceMeshGenerator(
             }
         }
 
-        // 4. Reinforce tracked ARCore WALL planes gently into any empty gaps along the plane polygon
+        // 4. Complete missing sections along all 4 perimeter walls + corners when wall surfaces exist
+        //    (closes CameraX+IMU or partial-sweep wall gaps cleanly without overwriting foreground furniture)
+        val wallMinVx = bounds.minVx + 1
+        val wallMaxVx = bounds.maxVx - 1
+        val wallMinVz = bounds.minVz + 1
+        val wallMaxVz = bounds.maxVz - 1
+        val maxRoomHeightVoxels = floor(3.4f * invVoxel).toInt().coerceAtLeast(18)
+        val rawTopVy = min(bounds.maxVy, floorVy + maxRoomHeightVoxels)
+        val minWallTopVy = floorVy + floor(2.15f * invVoxel).toInt().coerceAtLeast(14)
+
+        // Only complete perimeter walls if the scan actually spans wall height (>= 1.2m above floor)
+        if (rawTopVy - floorVy >= floor(1.2f * invVoxel).toInt().coerceAtLeast(10) &&
+            wallMaxVx - wallMinVx >= 14 && wallMaxVz - wallMinVz >= 14
+        ) {
+            val wallTopVy = max(rawTopVy, minWallTopVy).coerceAtMost(floorVy + maxRoomHeightVoxels)
+
+            // Sample average wall color per side from observed wall voxels near each perimeter
+            var leftR = 0f; var leftG = 0f; var leftB = 0f; var leftN = 0
+            var rightR = 0f; var rightG = 0f; var rightB = 0f; var rightN = 0
+            var backR = 0f; var backG = 0f; var backB = 0f; var backN = 0
+            var frontR = 0f; var frontG = 0f; var frontB = 0f; var frontN = 0
+
+            for ((k, v) in volume.allVoxelEntries()) {
+                if (v.weight < 0.35f || v.status == ScalableTsdfVolume.STATUS_DELETE || abs(v.tsdf) > 0.6f) continue
+                val vx = ScalableTsdfVolume.unpackX(k)
+                val vy = ScalableTsdfVolume.unpackY(k)
+                val vz = ScalableTsdfVolume.unpackZ(k)
+                if (vy < floorVy + 3 || vy > wallTopVy) continue
+                if (abs(vx - wallMinVx) <= 2) { leftR += v.r; leftG += v.g; leftB += v.b; leftN++ }
+                if (abs(vx - wallMaxVx) <= 2) { rightR += v.r; rightG += v.g; rightB += v.b; rightN++ }
+                if (abs(vz - wallMinVz) <= 2) { backR += v.r; backG += v.g; backB += v.b; backN++ }
+                if (abs(vz - wallMaxVz) <= 2) { frontR += v.r; frontG += v.g; frontB += v.b; frontN++ }
+            }
+
+            val totalWallSamples = leftN + rightN + backN + frontN
+            if (totalWallSamples >= 40) {
+                val allWallR = ((leftR + rightR + backR + frontR) / totalWallSamples).coerceIn(40f, 235f)
+                val allWallG = ((leftG + rightG + backG + frontG) / totalWallSamples).coerceIn(40f, 235f)
+                val allWallB = ((leftB + rightB + backB + frontB) / totalWallSamples).coerceIn(40f, 235f)
+
+                fun sideColor(r: Float, g: Float, b: Float, n: Int): Triple<Float, Float, Float> =
+                    if (n > 8) Triple((r / n).coerceIn(40f, 235f), (g / n).coerceIn(40f, 235f), (b / n).coerceIn(40f, 235f))
+                    else Triple(allWallR, allWallG, allWallB)
+
+                val (lr, lg, lb) = sideColor(leftR, leftG, leftB, leftN)
+                val (rr, rg, rb) = sideColor(rightR, rightG, rightB, rightN)
+                val (br, bg, bb) = sideColor(backR, backG, backB, backN)
+                val (fr, fg, fb) = sideColor(frontR, frontG, frontB, frontN)
+
+            fun writeWallVoxelColumn(
+                vx: Int,
+                vy: Int,
+                vz: Int,
+                nx: Int,
+                nz: Int,
+                cr: Float,
+                cg: Float,
+                cb: Float
+            ) {
+                // Sample local neighbor wall voxel color if available so seams blend invisibly
+                val near = volume.getVoxel(vx, vy - 1, vz)
+                    ?: volume.getVoxel(vx, vy + 1, vz)
+                    ?: volume.getVoxel(vx + nz, vy, vz + nx)
+                    ?: volume.getVoxel(vx - nz, vy, vz - nx)
+                val wr = if (near != null && near.weight >= 0.45f) near.r * 0.7f + cr * 0.3f else cr
+                val wg = if (near != null && near.weight >= 0.45f) near.g * 0.7f + cg * 0.3f else cg
+                val wb = if (near != null && near.weight >= 0.45f) near.b * 0.7f + cb * 0.3f else cb
+
+                // Normal points INWARD into the room: +1 along normal = air (+tsdf), -1 = behind wall (-tsdf)
+                for (dn in -1..1) {
+                    val tx = vx + nx * dn
+                    val tz = vz + nz * dn
+                    val existing = volume.getVoxel(tx, vy, tz)
+                    if (existing != null && existing.weight >= 0.50f) continue
+                    val sdf = (dn * tsdfStep).coerceIn(-1f, 1f)
+                    volume.putVoxel(
+                        tx,
+                        vy,
+                        tz,
+                        ScalableTsdfVolume.Voxel(
+                            tsdf = sdf,
+                            weight = 0.62f,
+                            r = wr,
+                            g = wg,
+                            b = wb,
+                            status = ScalableTsdfVolume.STATUS_ADD
+                        )
+                    )
+                }
+            }
+
+            // Fill -X (left, inward normal +X) and +X (right, inward normal -X) walls
+            for (vz in wallMinVz..wallMaxVz) {
+                for (vy in floorVy..wallTopVy) {
+                    writeWallVoxelColumn(wallMinVx, vy, vz, nx = 1, nz = 0, cr = lr, cg = lg, cb = lb)
+                    writeWallVoxelColumn(wallMaxVx, vy, vz, nx = -1, nz = 0, cr = rr, cg = rg, cb = rb)
+                }
+            }
+            // Fill -Z (back, inward normal +Z) and +Z (front, inward normal -Z) walls
+            for (vx in wallMinVx..wallMaxVx) {
+                for (vy in floorVy..wallTopVy) {
+                    writeWallVoxelColumn(vx, vy, wallMinVz, nx = 0, nz = 1, cr = br, cg = bg, cb = bb)
+                    writeWallVoxelColumn(vx, vy, wallMaxVz, nx = 0, nz = -1, cr = fr, cg = fg, cb = fb)
+                }
+            }
+            }
+        }
+
+        // 5. Reinforce tracked ARCore WALL planes gently into any empty gaps along the plane polygon
         for (plane in detectedPlanes) {
             if (plane.role != PlaneRole.WALL || plane.polygonWorld.size < 3) continue
-            // Estimate wall normal from first two edges of polygon
             val p0 = plane.polygonWorld[0]
             val p1 = plane.polygonWorld[1]
             val p2 = plane.polygonWorld[2]

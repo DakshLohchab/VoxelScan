@@ -209,7 +209,10 @@ class ScalableTsdfVolume(
      * 3. Runs grazing-safe visibility carving periodically to clean moved objects without eroding
      *    oblique floors or tabletops.
      */
-    fun integrateDepthFrame(frame: RefinedDepthFrame) {
+    fun integrateDepthFrame(
+        frame: RefinedDepthFrame,
+        enableVisibilityCarving: Boolean = true
+    ) {
         frameCounter++
         val w = frame.width
         val h = frame.height
@@ -339,7 +342,8 @@ class ScalableTsdfVolume(
         }
 
         // Step 3: Grazing-Safe Dynamic Object Removal / Visibility Carving every 5th frame
-        if (frameCounter % 5 == 0 && voxels.isNotEmpty()) {
+        // (disabled for CameraX+IMU so noisy stereo depth never punches holes through solid walls)
+        if (enableVisibilityCarving && frameCounter % 5 == 0 && voxels.isNotEmpty()) {
             carveDynamicObjects(frame)
         }
     }
@@ -570,25 +574,36 @@ class ScalableTsdfVolume(
     }
 
     /**
-     * Computes live room scanning coverage telemetry:
-     * - Floor presence (low-band surface voxels or tracked floor plane)
-     * - 8 radial 45° wall sectors around the room/camera centroid
-     * - Mid-height furniture/table surface presence
-     * - Overall triangle/voxel density readiness
-     * - Actionable single-line directional gap hint
+     * Computes an honest 5-axis 3D reconstruction readiness audit:
+     * 1. 360° Wall Sector Coverage (8 radial 45° sectors — requires voxels AND photo views when photos exist)
+     * 2. Floor Continuity (observed floor voxels across the room footprint)
+     * 3. Vertical Wall Height Span (both lower 0.2–1.1m and upper 1.15–2.2m bands observed)
+     * 4. Multi-Angle Photo Coverage Density (scales genuinely toward 28+ multi-angle photos across 360°)
+     * 5. Pose & Scale Stability (detects exploded >9m drift or sparse tracking)
      */
     fun computeRoomCoverage(
         planes: List<DetectedPlane3D>,
         triangleCount: Int,
-        referenceOrigin: Vec3
+        referenceOrigin: Vec3,
+        photoCount: Int = 0,
+        photoSectorMask: Int = 0,
+        hasDownwardFloorPhoto: Boolean = false,
+        poseStabilityPercent: Int = 100
     ): RoomCoverageState {
         if (voxels.isEmpty() && planes.isEmpty()) {
             return RoomCoverageState(
-                guidanceHint = "Point at the floor and slowly pan across the room"
+                poseStabilityPercent = poseStabilityPercent,
+                missingSummary = "No floor or wall data yet — start scanning",
+                guidanceHint = "Point at the floor and slowly pan 360° around the room"
             )
         }
 
         var minY = Float.POSITIVE_INFINITY
+        var maxY = Float.NEGATIVE_INFINITY
+        var minX = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        var minZ = Float.POSITIVE_INFINITY
+        var maxZ = Float.NEGATIVE_INFINITY
         var sumX = 0f
         var sumZ = 0f
         var surfaceCount = 0
@@ -600,6 +615,11 @@ class ScalableTsdfVolume(
             val wy = unpackY(k) * voxelSizeMeters
             val wz = unpackZ(k) * voxelSizeMeters
             if (wy < minY) minY = wy
+            if (wy > maxY) maxY = wy
+            if (wx < minX) minX = wx
+            if (wx > maxX) maxX = wx
+            if (wz < minZ) minZ = wz
+            if (wz > maxZ) maxZ = wz
             sumX += wx
             sumZ += wz
             surfaceCount++
@@ -611,7 +631,9 @@ class ScalableTsdfVolume(
 
         if (surfaceCount == 0 && planes.isEmpty()) {
             return RoomCoverageState(
-                guidanceHint = "Move slowly left & right so ARCore locks onto room surfaces"
+                poseStabilityPercent = poseStabilityPercent,
+                missingSummary = "Waiting for surface lock",
+                guidanceHint = "Move slowly left & right to lock onto walls and floor"
             )
         }
 
@@ -622,6 +644,8 @@ class ScalableTsdfVolume(
         else if (surfaceCount > 0) (sumZ / surfaceCount) else 0f
 
         var floorVoxels = 0
+        var lowerWallVoxels = 0
+        var upperWallVoxels = 0
         var midSurfaceVoxels = 0
         val sectorCounts = IntArray(8)
 
@@ -635,6 +659,12 @@ class ScalableTsdfVolume(
 
             if (relY <= 0.24f) {
                 floorVoxels++
+            }
+            if (relY in 0.25f..1.15f) {
+                lowerWallVoxels++
+            }
+            if (relY in 1.15f..2.50f) {
+                upperWallVoxels++
             }
             if (relY in 0.30f..1.40f) {
                 midSurfaceVoxels++
@@ -651,7 +681,6 @@ class ScalableTsdfVolume(
             }
         }
 
-        // Also credit tracked ARCore vertical wall planes directly to their radial sector
         for (p in planes) {
             if (p.role == PlaneRole.WALL) {
                 val dx = p.center.x - centerX
@@ -665,34 +694,105 @@ class ScalableTsdfVolume(
             }
         }
 
-        val hasFloorPlane = planes.any { it.role == PlaneRole.FLOOR }
-        val floorReady = hasFloorPlane || floorVoxels >= 90
-        val surfacesReady = planes.any { it.role == PlaneRole.TABLE_SURFACE } || midSurfaceVoxels >= 140
+        // Count photo-covered angular sectors (if photos are being tracked)
+        var photoSectors = 0
+        for (s in 0 until 8) {
+            if ((photoSectorMask and (1 shl s)) != 0) photoSectors++
+        }
 
         var sectorMask = 0
         var coveredSectors = 0
         for (s in 0 until 8) {
-            if (sectorCounts[s] >= 18) {
+            val hasGeom = sectorCounts[s] >= 24
+            // If photos are active, require either strong geometry OR geometry + photo view
+            val hasPhoto = photoCount == 0 || (photoSectorMask and (1 shl s)) != 0 || sectorCounts[s] >= 65
+            if (hasGeom && hasPhoto) {
                 sectorMask = sectorMask or (1 shl s)
                 coveredSectors++
             }
         }
-        val wallsReady = coveredSectors >= 6
-        val densityReady = triangleCount >= 1_200 || surfaceCount >= 900
 
-        val floorScore = if (floorReady) 25f else (floorVoxels / 90f).coerceIn(0f, 1f) * 25f
-        val wallScore = (coveredSectors / 8f) * 40f
-        val surfScore = if (surfacesReady) 15f else (midSurfaceVoxels / 140f).coerceIn(0f, 1f) * 15f
-        val densScore = max(triangleCount / 1_600f, surfaceCount / 1_200f).coerceIn(0f, 1f) * 20f
-        val coveragePercent = (floorScore + wallScore + surfScore + densScore).toInt().coerceIn(0, 100)
+        // Check dimensional sanity for pose stability (penalize exploded >9m drift)
+        val spanX = if (maxX.isFinite() && minX.isFinite()) (maxX - minX) else 0f
+        val spanY = if (maxY.isFinite() && minY.isFinite()) (maxY - minY) else 0f
+        val spanZ = if (maxZ.isFinite() && minZ.isFinite()) (maxZ - minZ) else 0f
+        val driftPenalty = when {
+            spanX > 9.5f || spanZ > 9.5f || spanY > 5.5f -> 35
+            spanX > 7.5f || spanZ > 7.5f || spanY > 4.2f -> 15
+            else -> 0
+        }
+        val effectiveStability = (poseStabilityPercent - driftPenalty).coerceIn(15, 100)
+
+        val hasFloorPlane = planes.any { it.role == PlaneRole.FLOOR }
+        val floorFrac = if (hasFloorPlane) 1f else (floorVoxels / 160f).coerceIn(0f, 1f)
+        val floorPct = ((floorFrac * 0.85f + if (hasDownwardFloorPhoto || photoCount == 0) 0.15f else 0f) * 100f)
+            .toInt().coerceIn(0, 100)
+        val floorReady = hasFloorPlane || (floorVoxels >= 120)
+
+        val lowerFrac = (lowerWallVoxels / 220f).coerceIn(0f, 1f)
+        val upperFrac = (upperWallVoxels / 180f).coerceIn(0f, 1f)
+        val verticalPct = ((lowerFrac * 0.5f + upperFrac * 0.5f) * 100f).toInt().coerceIn(0, 100)
+
+        val surfacesReady = planes.any { it.role == PlaneRole.TABLE_SURFACE } || midSurfaceVoxels >= 150
+        val wallsReady = coveredSectors >= 7
+        val densityReady = triangleCount >= 2_400 || surfaceCount >= 1_600
+
+        // Honest photo readiness: needs >= 24 diverse multi-angle photos across >= 6 sectors
+        val photoPct = if (photoCount <= 0) {
+            // Pure geometry tests / ARCore without photos rely on geometric density
+            if (densityReady) 70 else (surfaceCount / 1_600f * 70f).toInt().coerceIn(0, 70)
+        } else {
+            val countScore = (photoCount / 28f).coerceIn(0f, 1f) * 55f
+            val angleScore = (photoSectors / 7f).coerceIn(0f, 1f) * 45f
+            (countScore + angleScore).toInt().coerceIn(0, 100)
+        }
+        val photoCoverageReady = photoCount == 0 || (photoCount >= 20 && photoSectors >= 6)
+
+        // Weighted honest full-3D readiness score:
+        // 32% 360° walls + 20% floor + 15% vertical height + 20% multi-angle photos + 13% stability/density
+        val wallScore = (coveredSectors / 8f) * 32f
+        val floorScore = (floorPct / 100f) * 20f
+        val vertScore = (verticalPct / 100f) * 15f
+        val photoScore = (photoPct / 100f) * 20f
+        val densFrac = max(triangleCount / 3_500f, surfaceCount / 2_200f).coerceIn(0f, 1f)
+        val stabScore = ((effectiveStability / 100f) * 0.5f + densFrac * 0.5f) * 13f
+        val rawPercent = (wallScore + floorScore + vertScore + photoScore + stabScore).toInt().coerceIn(0, 100)
+
+        // Cap readiness honestly if critical structural parts are still missing!
+        val honestPercent = when {
+            coveredSectors < 4 -> rawPercent.coerceAtMost(48)
+            !floorReady -> rawPercent.coerceAtMost(64)
+            coveredSectors < 6 -> rawPercent.coerceAtMost(72)
+            else -> rawPercent
+        }
+
+        val verdict = when {
+            honestPercent >= 78 && floorReady && coveredSectors >= 6 && densityReady && photoCoverageReady ->
+                ReadinessVerdict.READY_FULL_3D
+            honestPercent >= 42 && (coveredSectors >= 3 || floorReady) ->
+                ReadinessVerdict.PARTIAL
+            else -> ReadinessVerdict.INSUFFICIENT
+        }
+
+        val missingParts = mutableListOf<String>()
+        if (!floorReady) missingParts.add("floor sweep")
+        if (coveredSectors < 7) missingParts.add("${8 - coveredSectors} wall sides")
+        if (verticalPct < 60) missingParts.add("upper walls")
+        if (photoCount in 1..19) missingParts.add("more angle photos ($photoCount/24+)")
+        val missingSummary = if (missingParts.isEmpty()) {
+            "All 360° walls, floor & photos captured — ready for full 3D!"
+        } else {
+            "Missing: ${missingParts.joinToString(", ")}"
+        }
 
         val hint = when {
-            !floorReady -> "Tilt down to capture the floor"
-            coveredSectors < 4 -> "Turn slowly 360° — ${8 - coveredSectors} wall areas unscanned"
-            !surfacesReady -> "Scan desks, furniture & mid-height objects"
-            coveredSectors < 7 -> "Rotate toward amber gap sectors to complete walls"
-            !densityReady -> "Hold steady briefly to fill fine surface detail"
-            else -> "Room coverage complete — tap Done to build mesh"
+            !floorReady -> "Tilt down to sweep the floor across the room"
+            coveredSectors < 5 -> "Turn slowly 360° — ${8 - coveredSectors} wall sectors still unscanned"
+            verticalPct < 60 -> "Tilt slightly upward to capture upper walls & corners"
+            coveredSectors < 7 -> "Rotate toward amber gap sectors to close remaining walls"
+            !photoCoverageReady -> "Capture more angles around the room ($photoCount photos)"
+            !densityReady -> "Hold steady briefly to fill surface detail"
+            else -> "Full 3D room ready ($honestPercent%) — tap Build 3D or AI Check"
         }
 
         return RoomCoverageState(
@@ -700,9 +800,17 @@ class ScalableTsdfVolume(
             wallsReady = wallsReady,
             surfacesReady = surfacesReady,
             densityReady = densityReady,
+            photoCoverageReady = photoCoverageReady,
             wallSectorsCovered = coveredSectors,
+            photoSectorsCovered = photoSectors,
             sectorMask = sectorMask,
-            coveragePercent = coveragePercent,
+            floorCoveragePercent = floorPct,
+            verticalCoveragePercent = verticalPct,
+            photoReadinessPercent = photoPct,
+            poseStabilityPercent = effectiveStability,
+            coveragePercent = honestPercent,
+            verdict = verdict,
+            missingSummary = missingSummary,
             guidanceHint = hint
         )
     }

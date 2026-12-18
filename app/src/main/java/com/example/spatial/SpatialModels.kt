@@ -249,17 +249,19 @@ enum class TrackingHealth {
 
 enum class CaptureMode {
     ARCORE_DEPTH,
+    CAMERAX_IMU_MVS,
     SIMULATION_FALLBACK;
 
     companion object {
         fun fromRaw(raw: String?): CaptureMode =
-            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: SIMULATION_FALLBACK
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: CAMERAX_IMU_MVS
     }
 }
 
 enum class DepthSourceMode {
     ARCORE_DEPTH,
     MONOCULAR_SGM,
+    CAMERAX_IMU_MVS,
     SIMULATION
 }
 
@@ -270,6 +272,7 @@ enum class LiveMeshOverlayMode {
 }
 
 enum class RenderMode {
+    PHOTO_TEXTURED,
     SHADED_SURFACE,
     CLAY_SURFACE,
     WIREFRAME,
@@ -351,23 +354,70 @@ data class MeasurementPointPair(
     val distanceMeters: Float
 )
 
+enum class LiveMeasureToolMode {
+    OFF,
+    DISTANCE,
+    HEIGHT
+}
+
+data class LiveScannerMeasurement(
+    val id: String,
+    val isHeight: Boolean,
+    val start: Vec3,
+    val end: Vec3,
+    val valueMeters: Float,
+    val label: String
+)
+
+enum class ReadinessVerdict {
+    INSUFFICIENT,
+    PARTIAL,
+    READY_FULL_3D
+}
+
 /**
- * Live room scanning coverage telemetry used to highlight unscanned gaps (floor, 360° wall sectors,
- * mid-height furniture surfaces, and mesh detail density) while scanning.
+ * Honest 5-axis 3D reconstruction readiness telemetry computed from actual captured voxels,
+ * 360° angular photo distribution, floor continuity, vertical wall height, and pose stability.
  */
 data class RoomCoverageState(
     val floorReady: Boolean = false,
     val wallsReady: Boolean = false,
     val surfacesReady: Boolean = false,
     val densityReady: Boolean = false,
-    val wallSectorsCovered: Int = 0, // out of 8 radial 45° sectors
-    val sectorMask: Int = 0,         // bitmask of 8 sectors (bit i = 45° sector around room center)
-    val coveragePercent: Int = 0,
+    val photoCoverageReady: Boolean = false,
+    val wallSectorsCovered: Int = 0,          // out of 8 radial 45° sectors with BOTH geometry + photos
+    val photoSectorsCovered: Int = 0,         // out of 8 radial 45° sectors with real captured photos
+    val sectorMask: Int = 0,                  // bitmask of 8 sectors (bit i = 45° sector around room center)
+    val floorCoveragePercent: Int = 0,        // 0..100 actual observed floor coverage
+    val verticalCoveragePercent: Int = 0,     // 0..100 lower + upper wall band coverage
+    val photoReadinessPercent: Int = 0,       // 0..100 multi-angle photo coverage readiness
+    val poseStabilityPercent: Int = 100,      // 0..100 camera pose/scale consistency
+    val coveragePercent: Int = 0,             // Honest composite 0..100 full-3D readiness score
+    val verdict: ReadinessVerdict = ReadinessVerdict.INSUFFICIENT,
+    val missingSummary: String = "Sweep floor and turn 360° around all walls",
     val guidanceHint: String = "Slowly sweep the floor and lower walls first"
 ) {
     val isCompleteEnough: Boolean
-        get() = floorReady && wallSectorsCovered >= 6 && densityReady
+        get() = verdict == ReadinessVerdict.READY_FULL_3D
 }
+
+/**
+ * Structured output returned by Free-Tier Gemini Vision (Firebase AI Logic) auditing whether
+ * the captured multi-angle room photos are sufficient for a complete 3D room model and
+ * estimating physical room dimensions to calibrate CameraX+IMU scale.
+ */
+data class GeminiRoomAudit(
+    val canBuildFull3D: Boolean,
+    val aiReadinessPercent: Int,
+    val roomType: String,
+    val estimatedWidthMeters: Float,
+    val estimatedDepthMeters: Float,
+    val estimatedHeightMeters: Float,
+    val missingAreas: List<String>,
+    val detectedFixtures: List<String>,
+    val nextScanTip: String,
+    val verdictSummary: String
+)
 
 /**
  * Configuration for [SurfaceMeshGenerator] Marching Cubes extraction and mesh completion.
@@ -379,6 +429,6 @@ data class SurfaceMeshConfig(
     val minIslandTriangles: Int = 18,
     val edgePreservingSmoothIterations: Int = 2,
     val sharpEdgeCosThreshold: Float = 0.65f,
-    val maxActiveCubes: Int = 85_000
+    val maxActiveCubes: Int = 140_000
 )
 

@@ -41,8 +41,13 @@ internal data class RoomPhoto(
         if (x !in 0 until depth.width || y !in 0 until depth.height) return false
         val index = y * depth.width + x
         val measured = depth.depthMeters[index]
-        val tolerance = (0.045f + distance * 0.025f).coerceAtMost(0.15f)
-        return measured > 0f && depth.confidence[index] >= 0.35f && abs(measured - distance) <= tolerance
+        val isImuMode = depth.source == DepthSourceMode.CAMERAX_IMU_MVS
+        val tolerance = if (isImuMode) {
+            (0.14f + distance * 0.08f).coerceAtMost(0.42f)
+        } else {
+            (0.045f + distance * 0.025f).coerceAtMost(0.15f)
+        }
+        return measured > 0f && depth.confidence[index] >= 0.30f && abs(measured - distance) <= tolerance
     }
 
     fun colorAt(u: Float, v: Float): Int {
@@ -59,7 +64,8 @@ internal object RoomPhotoBaker {
         if (mesh.isEmpty || photos.isEmpty()) return null
         val count = mesh.indices.size / 3
         val columns = ceil(sqrt(count.toDouble())).toInt()
-        val tile = (3072 / columns).coerceAtMost(20)
+        val maxAtlasWidth = if (columns > 260) 4096 else 3072
+        val tile = (maxAtlasWidth / columns).coerceAtMost(20)
         if (tile < 4) return null
         val width = columns * tile
         val height = ((count + columns - 1) / columns) * tile
@@ -68,6 +74,7 @@ internal object RoomPhotoBaker {
         val center = FloatArray(3)
         val projected = FloatArray(9)
         val best = FloatArray(9)
+        val fallbackBest = FloatArray(9)
         val positions = mesh.positions
         var photographedTexels = 0
 
@@ -85,25 +92,45 @@ internal object RoomPhotoBaker {
 
             var chosen: RoomPhoto? = null
             var score = 0f
+            var softChosen: RoomPhoto? = null
+            var softScore = 0f
             for (photo in photos) {
-                if (!photo.project(x, y, z, center) || !photo.sees(center[0], center[1], center[2])) continue
+                if (!photo.project(x, y, z, center)) continue
                 val pose = photo.depth.camToWorld
                 val dx = pose[12] - x
                 val dy = pose[13] - y
                 val dz = pose[14] - z
-                val distance = sqrt(dx * dx + dy * dy + dz * dz)
+                val distance = sqrt(dx * dx + dy * dy + dz * dz).coerceAtLeast(0.05f)
                 val facing = abs(normal.x * dx + normal.y * dy + normal.z * dz) / distance
-                if (facing < 0.25f) continue
+                if (facing < 0.22f) continue
                 val quality = facing * facing / distance
-                if (quality <= score) continue
-                if (!photo.project(positions[a], positions[a + 1], positions[a + 2], projected) ||
-                    !photo.project(positions[b], positions[b + 1], positions[b + 2], projected, 3) ||
-                    !photo.project(positions[c], positions[c + 1], positions[c + 2], projected, 6)
-                ) continue
-                chosen = photo
-                score = quality
-                projected.copyInto(best)
+
+                val strictVisible = photo.sees(center[0], center[1], center[2])
+                if (strictVisible) {
+                    if (quality <= score) continue
+                    if (!photo.project(positions[a], positions[a + 1], positions[a + 2], projected) ||
+                        !photo.project(positions[b], positions[b + 1], positions[b + 2], projected, 3) ||
+                        !photo.project(positions[c], positions[c + 1], positions[c + 2], projected, 6)
+                    ) continue
+                    chosen = photo
+                    score = quality
+                    projected.copyInto(best)
+                } else if (photo.depth.source == DepthSourceMode.CAMERAX_IMU_MVS &&
+                    chosen == null && quality > softScore && distance < 5.5f
+                ) {
+                    if (!photo.project(positions[a], positions[a + 1], positions[a + 2], projected) ||
+                        !photo.project(positions[b], positions[b + 1], positions[b + 2], projected, 3) ||
+                        !photo.project(positions[c], positions[c + 1], positions[c + 2], projected, 6)
+                    ) continue
+                    softChosen = photo
+                    softScore = quality
+                    projected.copyInto(fallbackBest)
+                }
             }
+
+            val useSoftFallback = chosen == null && softChosen != null
+            val activePhoto = chosen ?: softChosen
+            val activeProj = if (useSoftFallback) fallbackBest else best
 
             val left = triangle % columns * tile
             val top = triangle / columns * tile
@@ -127,15 +154,15 @@ internal object RoomPhotoBaker {
                     wc -= excess
                     val wa = 1f - wb - wc
                     val index = (top + row) * width + left + column
-                    if (chosen != null) {
-                        val za = wa * best[2]
-                        val zb = wb * best[5]
-                        val zc = wc * best[8]
+                    if (activePhoto != null) {
+                        val za = wa * activeProj[2]
+                        val zb = wb * activeProj[5]
+                        val zc = wc * activeProj[8]
                         val distance = za + zb + zc
-                        val u = (za * best[0] + zb * best[3] + zc * best[6]) / distance
-                        val v = (za * best[1] + zb * best[4] + zc * best[7]) / distance
-                        if (chosen.sees(u, v, distance)) {
-                            pixels[index] = chosen.colorAt(u, v)
+                        val u = (za * activeProj[0] + zb * activeProj[3] + zc * activeProj[6]) / distance
+                        val v = (za * activeProj[1] + zb * activeProj[4] + zc * activeProj[7]) / distance
+                        if (useSoftFallback || activePhoto.sees(u, v, distance)) {
+                            pixels[index] = activePhoto.colorAt(u, v)
                             photographedTexels++
                             continue
                         }

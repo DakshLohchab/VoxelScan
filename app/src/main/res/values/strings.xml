@@ -29,6 +29,15 @@
     <string name="render_clay">Clay</string>
     <string name="render_wireframe">Wire</string>
     <string name="render_heatmap">Height</string>
+    <string name="photo_shading_on">Smooth Lit</string>
+    <string name="photo_shading_off">Raw Photo</string>
+    <string name="scanner_demo_chip">Demo</string>
+    <string name="scanner_real_camera_chip">Camera</string>
+    <string name="scanner_ai_check_chip">AI Check</string>
+    <string name="measure_distance">Distance</string>
+    <string name="measure_height">Height</string>
+    <string name="calibrate_room_scale">Set Scale</string>
+    <string name="ai_readiness_dialog_title">3D Readiness &amp; AI Check</string>
     <string name="mode_orbit">Orbit</string>
     <string name="mode_walkthrough">Walk</string>
     <string name="tool_measure">Measure</string>
@@ -37,5 +46,11 @@
     <string name="ai_inspector_subtitle">Powered by High-Thinking Spatial Reasoning</string>
     <string name="cloud_export_label">Export 3D</string>
     <string name="cloud_upload_label">3DGS Upload</string>
+    <string name="colab_gpu_cta">Colab GPU</string>
+    <string name="colab_mcp_title">Colab GPU MCP Bridge</string>
+    <string name="connect_google_drive">Connect Google Drive</string>
+    <string name="open_in_colab">Open in Google Colab</string>
+    <string name="dispatch_gpu_render">Render Video on Colab GPU</string>
+    <string name="pick_room_video">Pick Room Video</string>
     <string name="sign_out">Sign Out</string>
 </resources>

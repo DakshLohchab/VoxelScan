@@ -72,11 +72,10 @@ class ArViewerViewModel(
 
     private val _uiState = MutableStateFlow(
         ArViewerUiState(
-            captureMode = if (arCoreSupported) CaptureMode.ARCORE_DEPTH else CaptureMode.SIMULATION_FALLBACK,
-            trackingHealth = if (arCoreSupported) TrackingHealth.INITIALIZING else TrackingHealth.SIMULATION_FALLBACK,
-            arSessionError = if (!arCoreSupported) {
-                "ARCore is not supported on this device."
-            } else null
+            captureMode = if (arCoreSupported) CaptureMode.ARCORE_DEPTH else CaptureMode.CAMERAX_IMU_MVS,
+            trackingHealth = if (arCoreSupported) TrackingHealth.INITIALIZING else TrackingHealth.OPTIMAL,
+            arSessionError = null,
+            statusMessage = if (arCoreSupported) null else "Live Camera + Gyro AR mode active"
         )
     )
     val uiState: StateFlow<ArViewerUiState> = _uiState.asStateFlow()
@@ -132,11 +131,28 @@ class ArViewerViewModel(
     }
 
     fun onArSessionFailed(reason: String) {
-        Log.w(AR_TAG, "ARSceneView session failed: $reason")
+        Log.w(AR_TAG, "ARSceneView unavailable ($reason) — switching to CameraX + Gyro AR preview")
         _uiState.update {
             it.copy(
-                arSessionError = reason,
-                trackingHealth = TrackingHealth.INITIALIZING
+                captureMode = CaptureMode.CAMERAX_IMU_MVS,
+                arSessionError = null,
+                trackingHealth = TrackingHealth.OPTIMAL,
+                statusMessage = "Using Camera + Gyro AR preview (ARCore not required)"
+            )
+        }
+    }
+
+    fun onImuPoseUpdate(pose: com.example.spatial.CameraXImuTracker.LivePoseSnapshot) {
+        if (_uiState.value.captureMode != CaptureMode.CAMERAX_IMU_MVS) return
+        _uiState.update {
+            it.copy(
+                trackingHealth = if (pose.sensorReady) TrackingHealth.OPTIMAL else TrackingHealth.INITIALIZING,
+                cameraViewMatrix = pose.worldToCam,
+                cameraProjMatrix = pose.projMatrix,
+                cameraPos = Vec3(pose.tx, pose.ty, pose.tz),
+                cameraForward = pose.forward,
+                cameraRight = pose.right,
+                cameraUp = pose.up
             )
         }
     }

@@ -114,6 +114,7 @@ class GpuMeshGlRenderer(
     private var studioRig = StudioCameraState()
     private var cameraMode = CameraControlMode.ORBIT
     private var renderMode = RenderMode.SHADED_SURFACE
+    private var photoShadingEnabled = true
     private var liveOverlayMode = LiveMeshOverlayMode.SHADED
     private var boundsCenter = Vec3(0f, 0f, 0f)
     private var boundsMinY = 0f
@@ -158,12 +159,14 @@ class GpuMeshGlRenderer(
     fun updateStudioState(
         rig: StudioCameraState,
         camMode: CameraControlMode,
-        mode: RenderMode
+        mode: RenderMode,
+        photoShading: Boolean = true
     ) {
         synchronized(stateLock) {
             studioRig = rig
             cameraMode = camMode
             renderMode = mode
+            photoShadingEnabled = photoShading
         }
     }
 
@@ -227,6 +230,7 @@ class GpuMeshGlRenderer(
         val curRig: StudioCameraState
         val curCamMode: CameraControlMode
         val curRenderMode: RenderMode
+        val curPhotoLit: Boolean
         val curLiveMode: LiveMeshOverlayMode
         val curCenter: Vec3
         val curMinY: Float
@@ -240,6 +244,7 @@ class GpuMeshGlRenderer(
             curRig = studioRig
             curCamMode = cameraMode
             curRenderMode = renderMode
+            curPhotoLit = photoShadingEnabled
             curLiveMode = liveOverlayMode
             curCenter = boundsCenter
             curMinY = boundsMinY
@@ -329,8 +334,11 @@ class GpuMeshGlRenderer(
         GLES30.glEnableVertexAttribArray(2)
         GLES30.glVertexAttribPointer(2, 3, GLES30.GL_FLOAT, false, stride, 6 * 4)
 
-        val showPhotos = !isTranslucentArOverlay && curRenderMode == RenderMode.SHADED_SURFACE && photoTextureId != 0
+        val showPhotos = !isTranslucentArOverlay &&
+            curRenderMode == RenderMode.PHOTO_TEXTURED &&
+            photoTextureId != 0
         GLES30.glUniform1i(GLES30.glGetUniformLocation(meshProgram, "uShowPhotos"), if (showPhotos) 1 else 0)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(meshProgram, "uPhotoLit"), if (curPhotoLit) 1 else 0)
         if (showPhotos) {
             GLES30.glEnableVertexAttribArray(3)
             GLES30.glVertexAttribPointer(3, 2, GLES30.GL_FLOAT, false, stride, 9 * Float.SIZE_BYTES)
@@ -362,6 +370,7 @@ class GpuMeshGlRenderer(
             }
         } else {
             val shaderMode = when (curRenderMode) {
+                RenderMode.PHOTO_TEXTURED -> 0
                 RenderMode.SHADED_SURFACE -> 0
                 RenderMode.CLAY_SURFACE -> 1
                 RenderMode.WIREFRAME -> 2
@@ -611,6 +620,7 @@ class GpuMeshGlRenderer(
             uniform float uMinY;
             uniform float uSpanY;
             uniform bool uShowPhotos;
+            uniform bool uPhotoLit;
             uniform sampler2D uPhotoAtlas;
 
             out vec4 fragColor;
@@ -627,7 +637,7 @@ class GpuMeshGlRenderer(
             }
 
             void main() {
-                if (uShowPhotos) {
+                if (uShowPhotos && !uPhotoLit) {
                     fragColor = vec4(texture(uPhotoAtlas, vPhotoUv).rgb, uAlpha);
                     return;
                 }
@@ -658,6 +668,14 @@ class GpuMeshGlRenderer(
 
                 vec3 hemiAmbient = mix(vec3(0.22, 0.25, 0.30), vec3(0.44, 0.48, 0.54), hemi);
                 float spec = pow(max(Vn.z, 0.0), 22.0) * 0.14;
+
+                if (uShowPhotos && uPhotoLit) {
+                    vec3 texColor = texture(uPhotoAtlas, vPhotoUv).rgb;
+                    float softLight = 0.64 + 0.22 * keyDiff + 0.10 * fillDiff + 0.10 * headlamp;
+                    vec3 litPhoto = texColor * softLight + vec3(spec * 0.35);
+                    fragColor = vec4(clamp(litPhoto, 0.0, 1.0), uAlpha);
+                    return;
+                }
 
                 vec3 baseColor;
                 if (uRenderMode == 1) {

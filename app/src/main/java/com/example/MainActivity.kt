@@ -35,6 +35,7 @@ import androidx.navigation.navArgument
 import com.example.auth.GoogleAuthHelper
 import com.example.data.ScanRepository
 import com.example.firebase.configureAppCheck
+import com.example.mcp.ColabMcpBridgeManager
 import com.example.ui.arviewer.ArViewerScreen
 import com.example.ui.arviewer.ArViewerViewModel
 import com.example.ui.auth.AuthScreen
@@ -124,6 +125,13 @@ private fun AuthenticatedVoxelScanNavHost(
     val navController = rememberNavController()
     val credentialManager = remember(context) { CredentialManager.create(context) }
     val scanRepository = remember(context) { ScanRepository(context) }
+    val colabMcpManager = remember(userId, scanRepository) {
+        ColabMcpBridgeManager(
+            context = context,
+            scansDir = scanRepository.getScansDirectory(),
+            userEmail = userEmail
+        )
+    }
 
     NavHost(
         navController = navController,
@@ -144,6 +152,7 @@ private fun AuthenticatedVoxelScanNavHost(
             ScanLibraryScreen(
                 viewModel = libraryViewModel,
                 userEmail = userEmail,
+                colabMcpManager = colabMcpManager,
                 onStartNewScan = { arSupported ->
                     navController.navigate("spatial_scanner/$arSupported")
                 },
@@ -213,6 +222,7 @@ private fun AuthenticatedVoxelScanNavHost(
             )
             Viewer3DScreen(
                 viewModel = viewerViewModel,
+                colabMcpManager = colabMcpManager,
                 onBack = { navController.popBackStack() },
                 onOpenArViewer = { targetScanId, arSupported ->
                     navController.navigate("ar_viewer/$targetScanId/$arSupported")

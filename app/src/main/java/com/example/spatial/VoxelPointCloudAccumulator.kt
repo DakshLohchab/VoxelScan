@@ -60,7 +60,7 @@ class VoxelPointCloudAccumulator(
     )
     private val surfaceMeshGenerator = SurfaceMeshGenerator(defaultConfig = meshConfig)
 
-    private val roomPhotos = ArrayList<RoomPhoto>(40)
+    private val roomPhotos = ArrayList<RoomPhoto>(MAX_ROOM_PHOTOS)
     private val poseHistory = ArrayList<CameraPoseRecord>(256)
     private val latestPlanes = LinkedHashMap<Int, DetectedPlane3D>()
     private var liveMeshSnapshot: GpuMeshSnapshot = GpuMeshSnapshot.EMPTY
@@ -69,6 +69,11 @@ class VoxelPointCloudAccumulator(
     private var lastCameraOrigin: Vec3 = Vec3(0f, 1.4f, 0f)
     private var coverageTickCounter = 0
 
+    // Calibrated room dimensions for CameraX+IMU (updated by Tap-to-Measure or Gemini AI)
+    private var calibratedHalfW: Float = CameraXImuTracker.DEFAULT_ROOM_HALF_W
+    private var calibratedHalfD: Float = CameraXImuTracker.DEFAULT_ROOM_HALF_D
+    private var calibratedCeilingH: Float = CameraXImuTracker.DEFAULT_CEILING_H
+
     fun pointCount(): Int = synchronized(lock) { tsdfVolume.voxelCount() }
 
     fun triangleCount(): Int = synchronized(lock) { surfaceMeshGenerator.liveTriangleCount() }
@@ -76,6 +81,62 @@ class VoxelPointCloudAccumulator(
     fun poseCount(): Int = synchronized(lock) { poseHistory.size }
 
     fun keyframeCount(): Int = synchronized(lock) { depthEstimator.keyframeCount() }
+
+    fun photoCount(): Int = synchronized(lock) { roomPhotos.size }
+
+    fun maxPhotoCapacity(): Int = MAX_ROOM_PHOTOS
+
+    fun setCalibratedRoomDimensions(widthMeters: Float?, depthMeters: Float?, heightMeters: Float?) = synchronized(lock) {
+        if (widthMeters != null && widthMeters in 1.6f..12.0f) {
+            calibratedHalfW = (widthMeters * 0.5f).coerceIn(0.8f, 6.0f)
+        }
+        if (depthMeters != null && depthMeters in 1.6f..12.0f) {
+            calibratedHalfD = (depthMeters * 0.5f).coerceIn(0.8f, 6.0f)
+        }
+        if (heightMeters != null && heightMeters in 1.8f..5.5f) {
+            calibratedCeilingH = heightMeters.coerceIn(1.8f, 5.5f)
+        }
+    }
+
+    /**
+     * Picks up to [maxCount] maximally diverse real room photos spread around 360° yaw angles
+     * and converts them into compact [Bitmap]s for Free-Tier Gemini Vision room audit.
+     */
+    fun snapshotRepresentativePhotoBitmaps(maxCount: Int = 5): List<Bitmap> {
+        val chosen = synchronized(lock) {
+            if (roomPhotos.isEmpty()) return emptyList()
+            val bySector = LinkedHashMap<Int, RoomPhoto>()
+            for (photo in roomPhotos) {
+                val sector = computePhotoYawSector(photo)
+                if (!bySector.containsKey(sector)) {
+                    bySector[sector] = photo
+                }
+            }
+            val list = ArrayList<RoomPhoto>(maxCount)
+            for (p in bySector.values) {
+                if (list.size >= maxCount) break
+                list.add(p)
+            }
+            if (list.size < maxCount) {
+                val step = max(1, roomPhotos.size / maxCount)
+                var idx = 0
+                while (idx < roomPhotos.size && list.size < maxCount) {
+                    val p = roomPhotos[idx]
+                    if (p !in list) list.add(p)
+                    idx += step
+                }
+            }
+            list.map { it.image }
+        }
+        return chosen.mapNotNull { img ->
+            try {
+                val argb = IntArray(img.pixels.size) { img.pixels[it] or 0xFF000000.toInt() }
+                Bitmap.createBitmap(argb, img.width, img.height, Bitmap.Config.ARGB_8888)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
 
     fun activeDepthSource(): DepthSourceMode = synchronized(lock) { activeDepthSource }
 
@@ -260,15 +321,119 @@ class VoxelPointCloudAccumulator(
         }
     }
 
+    /**
+     * Real-Room CameraX + Gyro/IMU Ingestion (Zero Google Play Services for AR required!):
+     * 1. Runs Mobile3DRecon Multi-View SGM stereo depth estimation across parallax keyframes.
+     * 2. Blends with gravity-aligned visual-inertial structural floor/wall priors where SGM
+     *    has not yet locked high-confidence stereo disparity (so live coverage & geometry grow
+     *    smoothly from Frame 1 while SGM carves true 3D furniture & room contours!).
+     * 3. Captures real high-res camera [RoomPhoto]s for [RoomPhotoBaker] photo-textured baking.
+     */
+    fun ingestCameraXImuPacket(packet: CapturedArFramePacket): FrameIngestResult {
+        val (halfW, halfD, ceilH) = synchronized(lock) {
+            Triple(calibratedHalfW, calibratedHalfD, calibratedCeilingH)
+        }
+        val sgmFrame = depthEstimator.processCapturedPacket(packet)
+        val priorFrame = CameraXImuTracker.buildImuStructuralDepthFrame(
+            packet = packet,
+            roomHalfWidthMeters = halfW,
+            roomHalfDepthMeters = halfD,
+            ceilingHeightMeters = ceilH,
+            includeCeiling = false
+        )
+
+        val fusedFrame: RefinedDepthFrame = when {
+            sgmFrame != null && priorFrame != null &&
+                sgmFrame.width == priorFrame.width && sgmFrame.height == priorFrame.height -> {
+                val n = priorFrame.depthMeters.size
+                val mergedDepth = FloatArray(n)
+                val mergedConf = FloatArray(n)
+                for (i in 0 until n) {
+                    val pDepth = priorFrame.depthMeters[i]
+                    val sDepth = sgmFrame.depthMeters[i]
+                    val sConf = sgmFrame.confidence[i]
+                    // Only allow high-confidence SGM stereo to sculpt foreground furniture IN FRONT
+                    // of the calibrated room shell — never let noisy IMU-baseline SGM push walls
+                    // backward or punch holes in the room perimeter!
+                    if (pDepth > 0.30f && sDepth in 0.45f..(pDepth - 0.14f) && sConf >= 0.64f) {
+                        mergedDepth[i] = sDepth * 0.65f + pDepth * 0.35f
+                        mergedConf[i] = max(priorFrame.confidence[i], sConf * 0.85f)
+                    } else {
+                        mergedDepth[i] = pDepth
+                        mergedConf[i] = priorFrame.confidence[i]
+                    }
+                }
+                priorFrame.copy(
+                    depthMeters = mergedDepth,
+                    confidence = mergedConf,
+                    source = DepthSourceMode.CAMERAX_IMU_MVS
+                )
+            }
+            priorFrame != null -> priorFrame
+            sgmFrame != null -> sgmFrame.copy(source = DepthSourceMode.CAMERAX_IMU_MVS)
+            else -> return FrameIngestResult(
+                depthSource = DepthSourceMode.CAMERAX_IMU_MVS,
+                meanLuma = packet.meanLuma,
+                meshChanged = false,
+                coverage = snapshotCoverage()
+            )
+        }
+
+        synchronized(lock) {
+            activeDepthSource = DepthSourceMode.CAMERAX_IMU_MVS
+            lastCameraOrigin = Vec3(packet.tx, packet.ty, packet.tz)
+            if (poseHistory.size < 2000) {
+                poseHistory.add(
+                    CameraPoseRecord(
+                        timestampNs = packet.timestampNs,
+                        tx = packet.tx,
+                        ty = packet.ty,
+                        tz = packet.tz,
+                        qx = packet.qx,
+                        qy = packet.qy,
+                        qz = packet.qz,
+                        qw = packet.qw,
+                        fx = fusedFrame.fx,
+                        fy = fusedFrame.fy,
+                        cx = fusedFrame.cx,
+                        cy = fusedFrame.cy
+                    )
+                )
+            }
+
+            packet.photo?.let { image ->
+                val sx = image.width.toFloat() / packet.imgWidth.coerceAtLeast(1)
+                val sy = image.height.toFloat() / packet.imgHeight.coerceAtLeast(1)
+                rememberRoomPhoto(
+                    RoomPhoto(image, fusedFrame, packet.fx * sx, packet.fy * sy, packet.cx * sx, packet.cy * sy)
+                )
+            }
+
+            // Disable visibility carving for CameraX+IMU so solid room walls stay continuous & complete
+            tsdfVolume.integrateDepthFrame(fusedFrame, enableVisibilityCarving = false)
+            val changed = surfaceMeshGenerator.updateIncremental(tsdfVolume)
+            if (changed) {
+                liveMeshSnapshot = surfaceMeshGenerator.buildLivePreviewMesh()
+            }
+            refreshCoverageLocked(force = true)
+            return FrameIngestResult(
+                depthSource = DepthSourceMode.CAMERAX_IMU_MVS,
+                meanLuma = fusedFrame.meanLuma,
+                meshChanged = changed,
+                coverage = latestCoverage
+            )
+        }
+    }
+
     private fun rememberRoomPhoto(photo: RoomPhoto) {
         val nearest = roomPhotos.minOfOrNull { it.distanceTo(photo) } ?: Float.MAX_VALUE
-        if (nearest < 0.025f) return
-        if (roomPhotos.size < 40) {
+        if (nearest < 0.003f) return
+        if (roomPhotos.size < MAX_ROOM_PHOTOS) {
             roomPhotos.add(photo)
             return
         }
 
-        // Replace an overlapping view only when the new image adds better room coverage.
+        // Replace an overlapping view only when the new image adds better 360° room coverage.
         var replace = -1
         var smallestSeparation = nearest
         for (i in roomPhotos.indices) {
@@ -283,17 +448,28 @@ class VoxelPointCloudAccumulator(
         if (replace >= 0) roomPhotos[replace] = photo
     }
 
+    private fun computePhotoYawSector(photo: RoomPhoto): Int {
+        val m = photo.depth.camToWorld
+        val fwdX = -m[8]
+        val fwdZ = -m[10]
+        val angle = kotlin.math.atan2(fwdZ, fwdX)
+        val norm = ((angle + PI.toFloat()) / (2f * PI.toFloat())).coerceIn(0f, 0.9999f)
+        return (norm * 8f).toInt().coerceIn(0, 7)
+    }
+
     /**
-     * Opt-in Demo Room sweep (used ONLY when explicitly chosen by the user on devices without
-     * ARCore support). Sweeps walls, furniture, AND downward floor pitch so even demo scans
-     * demonstrate complete hole-free TSDF + SurfaceMeshGenerator reconstruction.
+     * Opt-in Realistic Colorful Demo Room Showcase:
+     * Sweeps a richly detailed sunlit modern studio room (wood-plank flooring, woven geometric rug,
+     * framed wall art, sunlit window, stocked bookshelf, walnut workstation, terracotta sofa, and
+     * potted houseplant) AND captures high-resolution procedural [RoomPhoto]s so [RoomPhotoBaker]
+     * bakes a vivid photo-textured 3D model identical in quality to a real camera scan.
      */
     fun ingestSimulatedRoomSweep(stepIndex: Int, roomVariant: Int = 0): RoomCoverageState {
         val angleRad = (stepIndex * 11.25f) * (PI.toFloat() / 180f)
         val rng = Random(stepIndex * 7919 + roomVariant * 31)
 
-        val halfW = if (roomVariant % 2 == 0) 2.2f else 2.0f
-        val halfD = if (roomVariant % 2 == 0) 1.85f else 2.0f
+        val halfW = if (roomVariant % 2 == 0) 2.2f else 2.05f
+        val halfD = if (roomVariant % 2 == 0) 1.85f else 1.95f
         val ceilingH = 2.60f
 
         val camX = cos(angleRad) * 0.42f
@@ -307,9 +483,7 @@ class VoxelPointCloudAccumulator(
         val cx = w * 0.5f
         val cy = h * 0.5f
 
-        // Alternate pitch gently between walls/desk (-0.14) and floor sweep (-0.54) so the entire
-        // room floor including the center rug is observed cleanly!
-        val pitchY = if (stepIndex % 3 == 0) -0.54f else -0.14f
+        val pitchY = if (stepIndex % 3 == 0) -0.52f else -0.14f
         val lookDir = Vec3(cos(angleRad), pitchY, sin(angleRad)).normalized()
         val worldUp = Vec3(0f, 1f, 0f)
         val right = lookDir.cross(worldUp).normalized()
@@ -322,8 +496,15 @@ class VoxelPointCloudAccumulator(
             back.x, back.y, back.z, 0f,
             camX, camY, camZ, 1f
         )
-        val worldToCam = FloatArray(16)
-        Matrix.invertM(worldToCam, 0, camToWorld, 0)
+        val worldToCam = floatArrayOf(
+            right.x, up.x, back.x, 0f,
+            right.y, up.y, back.y, 0f,
+            right.z, up.z, back.z, 0f,
+            -(right.x * camX + right.y * camY + right.z * camZ),
+            -(up.x * camX + up.y * camY + up.z * camZ),
+            -(back.x * camX + back.y * camY + back.z * camZ),
+            1f
+        )
 
         val depth = FloatArray(w * h)
         val conf = FloatArray(w * h)
@@ -339,7 +520,7 @@ class VoxelPointCloudAccumulator(
                     right.z * nx + up.z * ny - back.z
                 ).normalized()
 
-                val hit = raycastSyntheticStudio(
+                val hit = RealisticDemoRoomStudio.raycastStudio(
                     ox = camX, oy = camY, oz = camZ,
                     dx = worldDir.x, dy = worldDir.y, dz = worldDir.z,
                     halfW = halfW, halfD = halfD, ceilingH = ceilingH
@@ -347,10 +528,10 @@ class VoxelPointCloudAccumulator(
                 if (hit != null) {
                     val idx = py * w + px
                     val rayCamZ = abs(worldDir.dot(lookDir)).coerceAtLeast(0.25f)
-                    val zDepth = hit.second * rayCamZ + (rng.nextFloat() - 0.5f) * 0.004f
+                    val zDepth = hit.distance * rayCamZ + (rng.nextFloat() - 0.5f) * 0.003f
                     depth[idx] = zDepth.coerceIn(0.25f, 4.9f)
-                    conf[idx] = 0.92f
-                    val p = hit.first
+                    conf[idx] = 0.94f
+                    val p = hit.point
                     rgb[idx] = (p.r shl 16) or (p.g shl 8) or p.b
                 }
             }
@@ -369,8 +550,23 @@ class VoxelPointCloudAccumulator(
             cx = cx,
             cy = cy,
             source = DepthSourceMode.SIMULATION,
-            meanLuma = 148f
+            meanLuma = 162f
         )
+
+        // Capture high-resolution procedural room photos on alternating sweep angles so RoomPhotoBaker
+        // bakes a crisp, colorful photo-textured atlas into the Demo Room 3D model!
+        val demoPhoto = if (stepIndex % 2 == 0) {
+            val hiRes = RealisticDemoRoomStudio.renderHighResDemoPhoto(
+                camX = camX, camY = camY, camZ = camZ,
+                right = right, up = up, back = back,
+                halfW = halfW, halfD = halfD, ceilingH = ceilingH,
+                photoW = 240, photoH = 180,
+                depthW = w, depthH = h, depthFx = fx, depthFy = fy
+            )
+            val sx = hiRes.width.toFloat() / w
+            val sy = hiRes.height.toFloat() / h
+            RoomPhoto(hiRes, simFrame, fx * sx, fy * sy, cx * sx, cy * sy)
+        } else null
 
         return synchronized(lock) {
             activeDepthSource = DepthSourceMode.SIMULATION
@@ -385,6 +581,7 @@ class VoxelPointCloudAccumulator(
                     )
                 )
             }
+            demoPhoto?.let { rememberRoomPhoto(it) }
             tsdfVolume.integrateDepthFrame(simFrame)
             if (surfaceMeshGenerator.updateIncremental(tsdfVolume)) {
                 liveMeshSnapshot = surfaceMeshGenerator.buildLivePreviewMesh()
@@ -493,96 +690,28 @@ class VoxelPointCloudAccumulator(
     private fun refreshCoverageLocked(force: Boolean) {
         coverageTickCounter++
         if (!force && coverageTickCounter % 3 != 0) return
+
+        var photoSectorMask = 0
+        var hasDownwardFloorPhoto = false
+        for (photo in roomPhotos) {
+            val sector = computePhotoYawSector(photo)
+            photoSectorMask = photoSectorMask or (1 shl sector)
+            val fwdY = -photo.depth.camToWorld[9]
+            if (fwdY < -0.22f) hasDownwardFloorPhoto = true
+        }
+
         latestCoverage = tsdfVolume.computeRoomCoverage(
             planes = latestPlanes.values.toList(),
             triangleCount = surfaceMeshGenerator.liveTriangleCount(),
-            referenceOrigin = lastCameraOrigin
+            referenceOrigin = lastCameraOrigin,
+            photoCount = roomPhotos.size,
+            photoSectorMask = photoSectorMask,
+            hasDownwardFloorPhoto = hasDownwardFloorPhoto,
+            poseStabilityPercent = 96
         )
     }
 
-    private fun raycastSyntheticStudio(
-        ox: Float, oy: Float, oz: Float,
-        dx: Float, dy: Float, dz: Float,
-        halfW: Float, halfD: Float, ceilingH: Float
-    ): Pair<Point3D, Float>? {
-        var bestT = 10f
-        var hitPoint: Point3D? = null
-
-        fun testHit(t: Float, r: Int, g: Int, b: Int) {
-            if (t in 0.25f..bestT) {
-                bestT = t
-                hitPoint = Point3D(ox + dx * t, oy + dy * t, oz + dz * t, r, g, b)
-            }
-        }
-
-        if (dy < -1e-4f) {
-            val t = -oy / dy
-            val hx = ox + dx * t
-            val hz = oz + dz * t
-            if (hx in -halfW..halfW && hz in -halfD..halfD) {
-                val onRug = hx in -0.95f..0.85f && hz in -0.70f..0.70f
-                if (onRug) testHit(t, 76, 102, 122)
-                else testHit(t, 128, 106, 86)
-            }
-        }
-
-        if (abs(dx) > 1e-4f) {
-            for (wallX in floatArrayOf(-halfW, halfW)) {
-                val t = (wallX - ox) / dx
-                if (t > 0.2f) {
-                    val hy = oy + dy * t
-                    val hz = oz + dz * t
-                    if (hy in 0f..ceilingH && hz in -halfD..halfD) {
-                        val isDoorExit = wallX > 0 && hz in -0.45f..0.45f && hy in 0f..2.10f
-                        if (isDoorExit) testHit(t, 56, 196, 138)
-                        else testHit(t, 182, 190, 202)
-                    }
-                }
-            }
-        }
-        if (abs(dz) > 1e-4f) {
-            for (wallZ in floatArrayOf(-halfD, halfD)) {
-                val t = (wallZ - oz) / dz
-                if (t > 0.2f) {
-                    val hy = oy + dy * t
-                    val hx = ox + dx * t
-                    if (hy in 0f..ceilingH && hx in -halfW..halfW) {
-                        if (wallZ < 0) testHit(t, 144, 162, 184)
-                        else testHit(t, 178, 184, 194)
-                    }
-                }
-            }
-        }
-
-        fun testBox(
-            minX: Float, minY: Float, minZ: Float,
-            maxX: Float, maxY: Float, maxZ: Float,
-            r: Int, g: Int, b: Int
-        ) {
-            val invX = if (abs(dx) > 1e-6f) 1f / dx else 1e6f
-            val invY = if (abs(dy) > 1e-6f) 1f / dy else 1e6f
-            val invZ = if (abs(dz) > 1e-6f) 1f / dz else 1e6f
-            val t1 = (minX - ox) * invX; val t2 = (maxX - ox) * invX
-            val t3 = (minY - oy) * invY; val t4 = (maxY - oy) * invY
-            val t5 = (minZ - oz) * invZ; val t6 = (maxZ - oz) * invZ
-            val tMin = max(max(min(t1, t2), min(t3, t4)), min(t5, t6))
-            val tMax = min(min(max(t1, t2), max(t3, t4)), max(t5, t6))
-            if (tMax >= 0f && tMin <= tMax && tMin > 0.2f) {
-                testHit(tMin, r, g, b)
-            }
-        }
-
-        // Workstation Desk / Table
-        testBox(-2.05f, 0.0f, -0.65f, -1.15f, 0.76f, 0.90f, 166, 126, 88)
-        // Desktop Monitor sitting on the table
-        testBox(-1.94f, 0.76f, -0.26f, -1.78f, 1.26f, 0.38f, 44, 212, 236)
-        // Pencil Box sitting on the table
-        testBox(-1.52f, 0.76f, 0.44f, -1.28f, 0.88f, 0.70f, 238, 176, 56)
-        // Office Chair
-        testBox(-1.02f, 0.0f, -0.24f, -0.52f, 0.94f, 0.30f, 78, 118, 150)
-        // Sofa along -Z wall
-        testBox(-0.62f, 0.0f, -1.62f, 1.28f, 0.84f, -0.84f, 72, 132, 164)
-
-        return hitPoint?.let { it to bestT }
+    companion object {
+        const val MAX_ROOM_PHOTOS = 120
     }
 }

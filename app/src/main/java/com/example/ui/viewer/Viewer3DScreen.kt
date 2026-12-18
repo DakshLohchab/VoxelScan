@@ -37,12 +37,15 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DoorFront
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.IosShare
+import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.MovieCreation
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Straighten
 import androidx.compose.material.icons.filled.ViewInAr
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -54,6 +57,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -95,6 +99,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.mcp.ColabMcpBridgeManager
 import com.example.render.GpuMeshGlRenderer
 import com.example.render.MeshRayPicker
 import com.example.render.StudioCameraMatrices
@@ -108,6 +113,7 @@ import com.example.spatial.RenderMode
 import com.example.spatial.SemanticCategory
 import com.example.spatial.SemanticObject3D
 import com.example.spatial.Vec3
+import com.example.ui.mcp.ColabMcpBridgeSheet
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -123,6 +129,7 @@ import kotlin.math.sin
 @Composable
 fun Viewer3DScreen(
     viewModel: Viewer3DViewModel,
+    colabMcpManager: ColabMcpBridgeManager? = null,
     onBack: () -> Unit,
     onOpenArViewer: (scanId: String, arCoreSupported: Boolean) -> Unit
 ) {
@@ -135,6 +142,7 @@ fun Viewer3DScreen(
     var viewportSize by remember { mutableStateOf(IntSize(1, 1)) }
     var showAiSheet by remember { mutableStateOf(false) }
     var showExportSheet by remember { mutableStateOf(false) }
+    var showColabBridgeSheet by remember { mutableStateOf(false) }
     var pendingSaveFile by remember { mutableStateOf<File?>(null) }
 
     var joyX by remember { mutableFloatStateOf(0f) }
@@ -274,6 +282,7 @@ fun Viewer3DScreen(
                     rig = rig,
                     cameraMode = state.cameraMode,
                     renderMode = state.renderMode,
+                    photoShadingEnabled = state.photoShadingEnabled,
                     modifier = Modifier.fillMaxSize()
                 )
 
@@ -496,6 +505,37 @@ fun Viewer3DScreen(
                 }
             }
 
+            if (colabMcpManager != null) {
+                Surface(
+                    onClick = { showColabBridgeSheet = true },
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+                    shape = CircleShape,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .align(Alignment.End)
+                        .minimumInteractiveComponentSize()
+                        .testTag("viewer_colab_gpu_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.MovieCreation,
+                            contentDescription = stringResource(R.string.colab_mcp_title),
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = "Colab GPU Video",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            }
+
             // Status banner / measurement hint
             val bannerText = state.statusBanner
                 ?: if (state.isMeasureMode) {
@@ -665,15 +705,57 @@ fun Viewer3DScreen(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Row 1: 4 GPU Shader Modes (Shaded / Clay / Wire / Height) — crisp single-line pills
+                    // Optional Smooth Shading toggle when viewing baked RoomPhotoBaker textures
+                    if (state.gpuMesh.photoTexture != null && state.renderMode == RenderMode.PHOTO_TEXTURED) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Room Photo Texture",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            FilterChip(
+                                selected = state.photoShadingEnabled,
+                                onClick = viewModel::togglePhotoShading,
+                                label = {
+                                    Text(
+                                        text = stringResource(
+                                            if (state.photoShadingEnabled) R.string.photo_shading_on else R.string.photo_shading_off
+                                        ),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.secondary
+                                ),
+                                modifier = Modifier.testTag("photo_shading_toggle")
+                            )
+                        }
+                    }
+
+                    // Row 1: GPU Shader Modes (Photo / Shaded / Clay / Wire / Height) — crisp single-line pills
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
+                        if (state.gpuMesh.photoTexture != null) {
+                            RenderModeChip(
+                                label = stringResource(R.string.render_photo),
+                                selected = state.renderMode == RenderMode.PHOTO_TEXTURED,
+                                onClick = { viewModel.setRenderMode(RenderMode.PHOTO_TEXTURED) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("render_mode_photo")
+                            )
+                        }
                         RenderModeChip(
-                            label = stringResource(
-                                if (state.gpuMesh.photoTexture != null) R.string.render_photo else R.string.render_shaded
-                            ),
+                            label = stringResource(R.string.render_shaded),
                             selected = state.renderMode == RenderMode.SHADED_SURFACE,
                             onClick = { viewModel.setRenderMode(RenderMode.SHADED_SURFACE) },
                             modifier = Modifier
@@ -833,6 +915,23 @@ fun Viewer3DScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
+                if (colabMcpManager != null) {
+                    Button(
+                        onClick = {
+                            showExportSheet = false
+                            showColabBridgeSheet = true
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("export_sheet_colab_gpu_button")
+                    ) {
+                        Icon(Icons.Filled.Memory, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Render GPU Video on Google Colab (MCP)", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+
                 if (state.isExporting) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -906,6 +1005,15 @@ fun Viewer3DScreen(
             }
         }
     }
+
+    if (showColabBridgeSheet && colabMcpManager != null) {
+        ColabMcpBridgeSheet(
+            bridgeManager = colabMcpManager,
+            targetScan = state.scan,
+            targetMesh = state.gpuMesh,
+            onDismiss = { showColabBridgeSheet = false }
+        )
+    }
 }
 
 @Composable
@@ -968,6 +1076,7 @@ private fun OpenGlStudioMeshViewport(
     rig: StudioCameraState,
     cameraMode: CameraControlMode,
     renderMode: RenderMode,
+    photoShadingEnabled: Boolean,
     modifier: Modifier = Modifier
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -993,8 +1102,13 @@ private fun OpenGlStudioMeshViewport(
     LaunchedEffect(mesh.version) {
         renderer.updateMesh(mesh)
     }
-    LaunchedEffect(rig, cameraMode, renderMode) {
-        renderer.updateStudioState(rig = rig, camMode = cameraMode, mode = renderMode)
+    LaunchedEffect(rig, cameraMode, renderMode, photoShadingEnabled) {
+        renderer.updateStudioState(
+            rig = rig,
+            camMode = cameraMode,
+            mode = renderMode,
+            photoShading = photoShadingEnabled
+        )
     }
 
     AndroidView(
@@ -1010,7 +1124,12 @@ private fun OpenGlStudioMeshViewport(
         },
         update = {
             renderer.updateMesh(mesh)
-            renderer.updateStudioState(rig = rig, camMode = cameraMode, mode = renderMode)
+            renderer.updateStudioState(
+                rig = rig,
+                camMode = cameraMode,
+                mode = renderMode,
+                photoShading = photoShadingEnabled
+            )
         }
     )
 }

@@ -4,9 +4,13 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.opengl.GLSurfaceView
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import com.example.spatial.CameraXImuTracker
+import com.example.spatial.CapturedArFramePacket
+import java.util.concurrent.Executors
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -42,6 +46,7 @@ import androidx.compose.material.icons.filled.LayersClear
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Straighten
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.WarningAmber
@@ -101,7 +106,9 @@ import com.example.spatial.ArCoreAvailabilityHelper
 import com.example.spatial.CaptureMode
 import com.example.spatial.DepthSourceMode
 import com.example.spatial.GpuMeshSnapshot
+import com.example.spatial.LiveMeasureToolMode
 import com.example.spatial.LiveMeshOverlayMode
+import com.example.spatial.ReadinessVerdict
 import com.example.spatial.RoomCoverageState
 import com.example.spatial.SemanticCategory
 import com.example.spatial.SemanticObject3D
@@ -130,6 +137,7 @@ fun ScannerScreen(
 
     var viewportSize by remember { mutableStateOf(IntSize(1, 1)) }
     var showFinishDialog by remember { mutableStateOf(false) }
+    var showAiAuditDialog by remember { mutableStateOf(false) }
     var arInstallReady by remember(context) {
         mutableStateOf(ArCoreAvailabilityHelper.isInstalledNow(context))
     }
@@ -194,50 +202,69 @@ fun ScannerScreen(
             .background(MaterialTheme.colorScheme.background)
             .onSizeChanged { viewportSize = it }
     ) {
-        // 1. Live Real-Room ARCore ARScene (NEVER bind CameraX in ARCORE_DEPTH mode — it steals the back camera lock!)
-        if (state.captureMode == CaptureMode.ARCORE_DEPTH) {
-            if (hasCameraPermission && arInstallReady && state.arSessionError == null) {
-                key(state.arRetryCounter) {
-                    ArCoreLiveViewport(
-                        onFrame = { session, frame ->
-                            viewModel.onArCoreFrame(
-                                session = session,
-                                frame = frame,
+        // 1. Live Real-Room ARCore ARScene OR Automatic CameraX+IMU Real-Room Scanner OR Opt-In Demo Room
+        when (state.captureMode) {
+            CaptureMode.ARCORE_DEPTH -> {
+                if (hasCameraPermission && arInstallReady && state.arSessionError == null) {
+                    key(state.arRetryCounter) {
+                        ArCoreLiveViewport(
+                            onFrame = { session, frame ->
+                                viewModel.onArCoreFrame(
+                                    session = session,
+                                    frame = frame,
+                                    viewportWidth = viewportSize.width.toFloat().coerceAtLeast(1f),
+                                    viewportHeight = viewportSize.height.toFloat().coerceAtLeast(1f)
+                                )
+                            },
+                            onArSessionFailed = { reason ->
+                                viewModel.onArSessionFailed(reason)
+                            }
+                        )
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.background)
+                    )
+                }
+            }
+            CaptureMode.CAMERAX_IMU_MVS -> {
+                if (hasCameraPermission) {
+                    CameraXImuLiveViewport(
+                        calibratedWidthMeters = state.calibratedRoomWidthMeters,
+                        calibratedDepthMeters = state.calibratedRoomDepthMeters,
+                        calibratedHeightMeters = state.calibratedRoomHeightMeters,
+                        shouldCapturePhoto = viewModel::shouldCaptureCameraXPhoto,
+                        onPacketAndPose = { packet, pose ->
+                            viewModel.onCameraXImuFrame(
+                                packet = packet,
+                                pose = pose,
                                 viewportWidth = viewportSize.width.toFloat().coerceAtLeast(1f),
                                 viewportHeight = viewportSize.height.toFloat().coerceAtLeast(1f)
                             )
-                        },
-                        onArSessionFailed = { reason ->
-                            viewModel.onArSessionFailed(reason)
                         }
                     )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.background)
+                    )
                 }
-            } else {
-                // Dark studio backdrop while Play Services for AR initializes or error card is shown
+            }
+            CaptureMode.SIMULATION_FALLBACK -> {
+                // Explicit opt-in Realistic Colorful Demo Room showcase
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .background(MaterialTheme.colorScheme.background)
                 )
             }
-        } else {
-            // Explicit opt-in Demo Room mode only
-            if (hasCameraPermission) {
-                CameraXPreviewBackdrop()
-            }
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        MaterialTheme.colorScheme.background.copy(
-                            alpha = if (hasCameraPermission) 0.56f else 1f
-                        )
-                    )
-            )
         }
 
         // 2. Live Translucent OpenGL ES 3.0 Growing Marching Cubes Mesh Overlay
-        // Mounted ONLY once real geometry exists so ARScene owns the display surface cleanly at startup
+        // Mounted ONLY once real geometry exists so ARScene/CameraX owns the display surface cleanly at startup
         if (!state.liveMesh.isEmpty && state.liveMeshOverlayMode != LiveMeshOverlayMode.OFF) {
             LiveGpuMeshArOverlay(
                 mesh = state.liveMesh,
@@ -256,10 +283,25 @@ fun ScannerScreen(
             viewMatrix = state.cameraViewMatrix,
             projMatrix = state.cameraProjMatrix,
             cameraPos = state.cameraPos,
-            isArCoreMode = state.captureMode == CaptureMode.ARCORE_DEPTH,
+            isArCoreMode = state.captureMode != CaptureMode.SIMULATION_FALLBACK,
             isScanning = state.capturePhase == CapturePhase.SCANNING,
             modifier = Modifier.fillMaxSize()
         )
+
+        // 3b. Live Tap-to-Measure Distance & Height 3D Overlay (CameraX + IMU & ARCore)
+        if (state.captureMode != CaptureMode.SIMULATION_FALLBACK &&
+            (state.measureToolMode != LiveMeasureToolMode.OFF || state.liveMeasurements.isNotEmpty())
+        ) {
+            LiveCameraMeasureOverlay(
+                measureToolMode = state.measureToolMode,
+                pendingStart = state.pendingMeasureStart,
+                measurements = state.liveMeasurements,
+                viewMatrix = state.cameraViewMatrix,
+                projMatrix = state.cameraProjMatrix,
+                onTapNormalized = viewModel::onViewportTapMeasure,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
 
         // 4. Transparent ARCore Recovery Card (NEVER silently falls into fake room!)
         if (state.arSessionError != null) {
@@ -364,14 +406,9 @@ fun ScannerScreen(
                             accent = MaterialTheme.colorScheme.secondary
                         )
                         TelemetryStat(
-                            label = "VOXELS",
-                            value = numFmt.format(state.pointCount),
+                            label = "PHOTOS",
+                            value = "${state.photoCount}/${state.maxPhotoCount}",
                             accent = MaterialTheme.colorScheme.primary
-                        )
-                        TelemetryStat(
-                            label = "KF",
-                            value = state.keyframeCount.toString(),
-                            accent = MaterialTheme.colorScheme.tertiary
                         )
                         TelemetryStat(
                             label = "TIME",
@@ -381,7 +418,7 @@ fun ScannerScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(6.dp))
 
                 FilterChip(
                     selected = state.liveMeshOverlayMode != LiveMeshOverlayMode.OFF,
@@ -416,12 +453,124 @@ fun ScannerScreen(
                     ),
                     modifier = Modifier.testTag("scanner_live_mesh_toggle")
                 )
+
+                Spacer(modifier = Modifier.width(6.dp))
+
+                // Quick switch between Real Camera Scanner and Realistic Colorful Demo Room showcase
+                val isDemo = state.captureMode == CaptureMode.SIMULATION_FALLBACK
+                FilterChip(
+                    selected = isDemo,
+                    onClick = {
+                        if (isDemo) viewModel.switchToCameraXRealScanner()
+                        else viewModel.switchToExplicitDemoRoom()
+                    },
+                    label = {
+                        Text(
+                            text = stringResource(
+                                if (isDemo) R.string.scanner_real_camera_chip else R.string.scanner_demo_chip
+                            ),
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+                        labelColor = MaterialTheme.colorScheme.onSurface,
+                        selectedContainerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                        selectedLabelColor = MaterialTheme.colorScheme.tertiary
+                    ),
+                    modifier = Modifier.testTag("scanner_mode_switch_chip")
+                )
+            }
+
+            // Live CameraX Measure (Distance / Height) + Free Gemini AI Readiness Check Chips
+            if (state.captureMode != CaptureMode.SIMULATION_FALLBACK) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val measureActive = state.measureToolMode != LiveMeasureToolMode.OFF
+                    FilterChip(
+                        selected = measureActive,
+                        onClick = viewModel::toggleMeasureTool,
+                        label = {
+                            val countSuffix = if (state.liveMeasurements.isNotEmpty()) " (${state.liveMeasurements.size})" else ""
+                            Text(
+                                text = when (state.measureToolMode) {
+                                    LiveMeasureToolMode.DISTANCE -> "Distance$countSuffix"
+                                    LiveMeasureToolMode.HEIGHT -> "Height$countSuffix"
+                                    LiveMeasureToolMode.OFF -> "${stringResource(R.string.tool_measure)}$countSuffix"
+                                },
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Filled.Straighten,
+                                contentDescription = "Toggle live distance and height tool",
+                                modifier = Modifier.size(15.dp)
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+                            labelColor = MaterialTheme.colorScheme.onSurface,
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                            selectedLabelColor = MaterialTheme.colorScheme.primary,
+                            selectedLeadingIconColor = MaterialTheme.colorScheme.primary
+                        ),
+                        modifier = Modifier.testTag("scanner_measure_toggle")
+                    )
+
+                    FilterChip(
+                        selected = state.geminiAudit != null || state.isRunningGeminiAudit,
+                        onClick = {
+                            showAiAuditDialog = true
+                            if (state.geminiAudit == null && !state.isRunningGeminiAudit && state.photoCount > 0) {
+                                viewModel.runGeminiRoomAudit()
+                            }
+                        },
+                        label = {
+                            Text(
+                                text = when {
+                                    state.isRunningGeminiAudit -> "AI Checking…"
+                                    state.geminiAudit != null -> "AI ${state.geminiAudit!!.aiReadinessPercent}%"
+                                    else -> stringResource(R.string.scanner_ai_check_chip)
+                                },
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        },
+                        leadingIcon = {
+                            if (state.isRunningGeminiAudit) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(13.dp),
+                                    strokeWidth = 1.8.dp,
+                                    color = MaterialTheme.colorScheme.secondary
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Filled.AutoAwesome,
+                                    contentDescription = "Run free Gemini 3D readiness check",
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+                            labelColor = MaterialTheme.colorScheme.onSurface,
+                            selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            selectedLabelColor = MaterialTheme.colorScheme.secondary,
+                            selectedLeadingIconColor = MaterialTheme.colorScheme.secondary
+                        ),
+                        modifier = Modifier.testTag("scanner_ai_audit_button")
+                    )
+                }
             }
 
             // Live Room Coverage Checklist + 360° Gap Radar Ring (shown during scanning / paused)
             if (state.capturePhase == CapturePhase.SCANNING || state.capturePhase == CapturePhase.PAUSED) {
                 LiveRoomCoverageCard(
                     coverage = state.roomCoverage,
+                    onClickAudit = { showAiAuditDialog = true },
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("scanner_coverage_card")
@@ -463,6 +612,19 @@ fun ScannerScreen(
                         text = state.errorMessage.orEmpty(),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error
+                    )
+                }
+
+                // Live Distance / Height Tap-to-Measure Controls (directly inside CameraX dock)
+                if (state.measureToolMode != LiveMeasureToolMode.OFF && state.capturePhase != CapturePhase.BUILDING) {
+                    MeasureToolbarStrip(
+                        mode = state.measureToolMode,
+                        pendingStart = state.pendingMeasureStart,
+                        measurements = state.liveMeasurements,
+                        onSelectMode = viewModel::setMeasureToolMode,
+                        onUndo = viewModel::undoLastMeasurement,
+                        onClear = viewModel::clearMeasurements,
+                        onCalibrateScale = viewModel::applyMeasurementToRoomScale
                     )
                 }
 
@@ -615,21 +777,88 @@ fun ScannerScreen(
     }
 
     if (showFinishDialog) {
+        val cov = state.roomCoverage
+        val emerald = MaterialTheme.colorScheme.secondary
+        val amber = MaterialTheme.colorScheme.tertiary
+        val errRed = MaterialTheme.colorScheme.error
+        val (verdictTitle, verdictColor) = when (cov.verdict) {
+            ReadinessVerdict.READY_FULL_3D -> "Ready for Full 3D Room · ${cov.coveragePercent}%" to emerald
+            ReadinessVerdict.PARTIAL -> "Partial Coverage · ${cov.coveragePercent}%" to amber
+            ReadinessVerdict.INSUFFICIENT -> "Low Coverage · ${cov.coveragePercent}%" to errRed
+        }
+
         AlertDialog(
             onDismissRequest = { showFinishDialog = false },
             containerColor = MaterialTheme.colorScheme.surface,
-            title = { Text("Build 3D scan") },
+            title = { Text("Build 3D Room Check") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = if (state.captureMode == CaptureMode.ARCORE_DEPTH) {
-                            "GLB includes camera textures where photos and depth agree."
-                        } else {
-                            "Demo geometry exports to GLB, OBJ and PLY."
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    if (state.captureMode != CaptureMode.SIMULATION_FALLBACK) {
+                        Surface(
+                            color = verdictColor.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, verdictColor.copy(alpha = 0.55f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = verdictTitle,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = verdictColor
+                                )
+                                Text(
+                                    text = "Photos: ${state.photoCount}/${state.maxPhotoCount} (${cov.photoSectorsCovered}/8 views) · Walls: ${cov.wallSectorsCovered}/8 · Floor: ${cov.floorCoveragePercent}%",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                if (cov.missingSummary.isNotBlank() && cov.verdict != ReadinessVerdict.READY_FULL_3D) {
+                                    Text(
+                                        text = "Missing for full 3D: ${cov.missingSummary}. Unscanned walls will be auto-completed from neighboring views.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = amber
+                                    )
+                                }
+                                if (state.geminiAudit != null) {
+                                    val ai = state.geminiAudit!!
+                                    Text(
+                                        text = "Gemini AI (${ai.aiReadinessPercent}%): ${ai.verdictSummary}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                showFinishDialog = false
+                                showAiAuditDialog = true
+                                viewModel.runGeminiRoomAudit()
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(42.dp)
+                                .testTag("finish_dialog_ai_check_button")
+                        ) {
+                            Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (state.geminiAudit == null) "Verify with Free Gemini AI First" else "Re-Run Gemini AI Check",
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = "Builds a colorful photo-textured 3D Demo Room exported to GLB, OBJ, and PLY.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
                     OutlinedTextField(
                         value = roomTitleDraft,
                         onValueChange = { roomTitleDraft = it.take(120) },
@@ -649,7 +878,11 @@ fun ScannerScreen(
                     },
                     modifier = Modifier.testTag("confirm_build_3d_button")
                 ) {
-                    Text("Build 3D", color = MaterialTheme.colorScheme.primary)
+                    Text(
+                        text = if (cov.verdict == ReadinessVerdict.READY_FULL_3D || state.captureMode == CaptureMode.SIMULATION_FALLBACK)
+                            "Build Full 3D" else "Build Anyway",
+                        color = MaterialTheme.colorScheme.primary
+                    )
                 }
             },
             dismissButton = {
@@ -659,19 +892,46 @@ fun ScannerScreen(
             }
         )
     }
+
+    if (showAiAuditDialog) {
+        GeminiRoomAuditDialog(
+            coverage = state.roomCoverage,
+            photoCount = state.photoCount,
+            maxPhotoCount = state.maxPhotoCount,
+            calibratedWidth = state.calibratedRoomWidthMeters,
+            calibratedDepth = state.calibratedRoomDepthMeters,
+            calibratedHeight = state.calibratedRoomHeightMeters,
+            audit = state.geminiAudit,
+            isRunning = state.isRunningGeminiAudit,
+            error = state.geminiAuditError,
+            onRunAudit = viewModel::runGeminiRoomAudit,
+            onDismiss = {
+                viewModel.clearGeminiAuditError()
+                showAiAuditDialog = false
+            }
+        )
+    }
 }
 
 @Composable
 private fun LiveRoomCoverageCard(
     coverage: RoomCoverageState,
+    onClickAudit: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val emerald = MaterialTheme.colorScheme.secondary
     val amber = MaterialTheme.colorScheme.tertiary
+    val errRed = MaterialTheme.colorScheme.error
+    val statusColor = when (coverage.verdict) {
+        ReadinessVerdict.READY_FULL_3D -> emerald
+        ReadinessVerdict.PARTIAL -> amber
+        ReadinessVerdict.INSUFFICIENT -> errRed
+    }
     val borderAccent = if (coverage.isCompleteEnough) emerald.copy(alpha = 0.65f)
     else MaterialTheme.colorScheme.outlineVariant
 
     Surface(
+        onClick = onClickAudit,
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
         shape = RoundedCornerShape(16.dp),
         border = BorderStroke(1.dp, borderAccent),
@@ -711,7 +971,7 @@ private fun LiveRoomCoverageCard(
                 Text(
                     text = "${coverage.coveragePercent}%",
                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
-                    color = if (coverage.isCompleteEnough) emerald else MaterialTheme.colorScheme.onSurface
+                    color = statusColor
                 )
             }
 
@@ -721,17 +981,25 @@ private fun LiveRoomCoverageCard(
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    CoverageCheckPill("Floor", coverage.floorReady, Modifier.weight(1f))
-                    CoverageCheckPill("Walls ${coverage.wallSectorsCovered}/8", coverage.wallsReady, Modifier.weight(1.25f))
-                    CoverageCheckPill("Items", coverage.surfacesReady, Modifier.weight(1f))
-                    CoverageCheckPill("Detail", coverage.densityReady, Modifier.weight(1f))
+                    CoverageCheckPill("Floor", coverage.floorReady, Modifier.weight(0.9f))
+                    CoverageCheckPill("Walls ${coverage.wallSectorsCovered}/8", coverage.wallsReady, Modifier.weight(1.2f))
+                    CoverageCheckPill("Views ${coverage.photoSectorsCovered}/8", coverage.photoCoverageReady, Modifier.weight(1.2f))
+                    CoverageCheckPill(
+                        label = when (coverage.verdict) {
+                            ReadinessVerdict.READY_FULL_3D -> "Ready"
+                            ReadinessVerdict.PARTIAL -> "Partial"
+                            ReadinessVerdict.INSUFFICIENT -> "Low"
+                        },
+                        done = coverage.verdict == ReadinessVerdict.READY_FULL_3D,
+                        modifier = Modifier.weight(0.9f)
+                    )
                 }
                 Text(
                     text = coverage.guidanceHint,
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (coverage.isCompleteEnough) emerald else amber,
+                    color = statusColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -935,23 +1203,47 @@ private fun ArCoreLiveViewport(
 }
 
 @Composable
-private fun CameraXPreviewBackdrop() {
+private fun CameraXImuLiveViewport(
+    calibratedWidthMeters: Float,
+    calibratedDepthMeters: Float,
+    calibratedHeightMeters: Float,
+    shouldCapturePhoto: () -> Boolean,
+    onPacketAndPose: (CapturedArFramePacket, CameraXImuTracker.LivePoseSnapshot) -> Unit
+) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val context = LocalContext.current
+    val tracker = remember(context) { CameraXImuTracker(context) }
+    val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
     var boundProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
 
-    DisposableEffect(Unit) {
+    LaunchedEffect(calibratedWidthMeters, calibratedDepthMeters, calibratedHeightMeters) {
+        tracker.calibrateRoomDimensions(
+            widthMeters = calibratedWidthMeters,
+            depthMeters = calibratedDepthMeters,
+            heightMeters = calibratedHeightMeters
+        )
+    }
+
+    DisposableEffect(tracker) {
+        tracker.start()
         onDispose {
+            tracker.stop()
             try {
                 boundProvider?.unbindAll()
             } catch (_: Throwable) {
             }
             boundProvider = null
+            try {
+                analyzerExecutor.shutdown()
+            } catch (_: Throwable) {
+            }
         }
     }
 
     AndroidView(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("camerax_imu_viewport"),
         factory = { ctx ->
             val previewView = PreviewView(ctx).apply {
                 scaleType = PreviewView.ScaleType.FILL_CENTER
@@ -964,11 +1256,30 @@ private fun CameraXPreviewBackdrop() {
                     val preview = Preview.Builder().build().also {
                         it.surfaceProvider = previewView.surfaceProvider
                     }
+                    val analysis = ImageAnalysis.Builder()
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                        .build()
+                    analysis.setAnalyzer(analyzerExecutor) { imageProxy ->
+                        try {
+                            val pair = tracker.capturePacketFromImageProxy(
+                                imageProxy = imageProxy,
+                                capturePhoto = shouldCapturePhoto()
+                            )
+                            if (pair != null) {
+                                onPacketAndPose(pair.first, pair.second)
+                            }
+                        } catch (_: Throwable) {
+                        } finally {
+                            imageProxy.close()
+                        }
+                    }
                     provider.unbindAll()
                     provider.bindToLifecycle(
                         lifecycleOwner,
                         CameraSelector.DEFAULT_BACK_CAMERA,
-                        preview
+                        preview,
+                        analysis
                     )
                 } catch (_: Throwable) {
                 }
@@ -1075,6 +1386,7 @@ private fun TrackingStatusPill(
     val depthTag = when (depthSource) {
         DepthSourceMode.ARCORE_DEPTH -> "AR Depth"
         DepthSourceMode.MONOCULAR_SGM -> "MVS SGM"
+        DepthSourceMode.CAMERAX_IMU_MVS -> "Camera+IMU"
         DepthSourceMode.SIMULATION -> "Demo"
     }
     val (label, dotColor) = when (health) {
